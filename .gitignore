@@ -1,0 +1,17 @@
+# Logs & runtime artifacts
+logs/
+*.tmp
+*.tmp.*
+*.pid
+
+# Python bytecode & caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Captures & temporary screenshots
+*.png
+*.jpg
+*.jpeg

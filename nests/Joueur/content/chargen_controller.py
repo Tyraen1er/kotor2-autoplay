@@ -1,0 +1,457 @@
+"""Controleur autonome de creation de personnage KotOR 2 (Nouvelle partie -> Jeu).
+
+Utilise le build fourni par Regles-Jeu::plan_character_creation_build et pilote
+les ecrans successifs en 1024x768 (Nouvelle partie, Sexe/Classe, Personnalise,
+Portrait, Attributs, Competences, Dons, Saisie du Nom via type_text, Jouer)
+jusqu'a l'entree en jeu (ingame=True, leader_valid=True).
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+NEST_DIR = SCRIPT_DIR.parent
+PROJECT_ROOT = NEST_DIR.parents[1]
+for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
+from core.specialist_runner import load_nest_module  # noqa: E402
+from core.ui_knowledge import UIKnowledge  # noqa: E402
+
+CHARGEN_JOURNAL_NAME = "chargen.jsonl"
+CHARGEN_RESULT_NAME = "chargen_result.json"
+MAX_BACKEND_ERRORS = 3
+# Stagnation : meme action repetee N fois alors que l'ecran n'a pas bouge (diff central < seuil) -> Sondeur.
+ACTION_REPEAT_BEFORE_PROBE = 3
+SCREEN_STILL_PCT = 1.25
+MAX_SONDEUR_RUNS = 2
+
+
+def is_in_game(gs: dict[str, Any]) -> bool:
+    """Vrai uniquement sur une telemettrie fraiche confirmant l'entree en jeu."""
+    return (
+        isinstance(gs, dict)
+        and gs.get("fresh") is True
+        and gs.get("ingame") is True
+        and gs.get("leader_valid") is True
+    )
+
+
+def _gs_brief(gs: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(gs, dict):
+        return {}
+    return {k: gs.get(k) for k in ("available", "fresh", "ingame", "leader_valid", "module", "paused", "combat", "dlg_active")}
+
+
+CHARGEN_SYSTEM_PROMPT = """Tu es le controleur de creation de personnage KotOR 2 (fenetre 1024x768).
+Tu recois le build cible exact (classe, sexe, attributs 30 pts, competences, don, nom) et l'etat/capture HD courant.
+Retourne UNIQUEMENT un objet JSON strict :
+{
+  "step": "main_menu|class_select|mode_select|portrait|attributes|skills|feats|name|confirm|prologue_choice|ingame",
+  "thought": "raisonnement court",
+  "actions": [
+    {"action": "macro", "args": {"name": "new_game"}},
+    {"action": "click", "args": {"x": 512, "y": 384}},
+    {"action": "type_text", "args": {"text": "Exile", "clear_first": true}},
+    {"action": "press", "args": {"key": "enter"}},
+    {"action": "wait", "args": {"seconds": 1.5}},
+    {"action": "done", "args": {"summary": "Personnage cree et partie lancee"}}
+  ]
+}
+Regles :
+1. Propose 1 a 3 actions precises par tour.
+2. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} apres avoir clique le champ texte.
+3. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}.
+4. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie : en jeu, ETAT MOTEUR indique ingame=true. Tant que ce n'est pas le cas, tu es encore dans la creation (choix de classe, portrait, caracteristiques, competences, dons, nom) et tu dois agir.
+5. CLAVIER D'ABORD, souris en tout dernier recours. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee (ecran des Dons : navigation horizontale uniquement). Ex. {"action": "press", "args": {"key": "right"}} avec key parmi up|down|left|right|enter|tab|1..9.
+6. Si un ecran ne reagit pas comme prevu, ou pour verifier l'effet d'une touche, demande {"action": "probe", "args": {"key": "<touche a tester>", "goal": "<ce que tu veux accomplir>"}} : un centre de reflexion teste la touche, mesure son effet et te le donne au pas suivant.
+7. Les lignes « ECRAN CONNU » et les conclusions du SONDEUR viennent d'essais deja mesures sur cet ecran : applique-les plutot que de deviner. Ne repete pas une action qui n'a rien change.
+"""
+
+
+def get_recommended_build(archetype: str = "sentinel_balanced", name: str = "Exile") -> dict[str, Any]:
+    rules_mod = load_nest_module("Regles-Jeu", "content/tools.py")
+    return rules_mod.plan_character_creation_build(archetype=archetype, name=name)
+
+
+class CharacterCreationController:
+    """Pilote la creation complete d'un personnage KotOR 2."""
+
+    def __init__(
+        self,
+        backend: Any,
+        *,
+        archetype: str = "sentinel_balanced",
+        name: str = "Exile",
+        max_steps: int = 35,
+        max_probes: int = 8,
+        dry_run: bool = False,
+        driver_adapter: Any = None,
+    ) -> None:
+        self.backend = backend
+        self.build = get_recommended_build(archetype=archetype, name=name)
+        self.max_steps = int(max_steps)
+        self.max_probes = int(max_probes)
+        self.dry_run = bool(dry_run)
+        self.driver_adapter = driver_adapter
+
+    def _call_backend(self, user_prompt: str, image: Any = None) -> dict[str, Any]:
+        mime, image_b64 = encode_pil_image_b64(image, max_width=768, fmt="JPEG", quality=88)
+        t0 = time.monotonic()
+        print("[CHARGEN] Appel Mistral Vision en cours...", flush=True)
+        sig = inspect.signature(self.backend.chat_json)
+        params = sig.parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {
+            "system_prompt": CHARGEN_SYSTEM_PROMPT,
+            "user_text": user_prompt,
+            "image_b64": image_b64,
+            "agent_name": "Joueur",
+        }
+        if mime and ("image_mime" in params or accepts_kw):
+            kwargs["image_mime"] = mime
+        res = self.backend.chat_json(**kwargs)
+        print(f"[CHARGEN] Reponse Mistral recue en {time.monotonic() - t0:.1f}s", flush=True)
+        return res if isinstance(res, dict) else json.loads(str(res))
+
+    def run(self) -> dict[str, Any]:
+        """Lance la creation ; trace chaque evenement dans logs/sessions/chargen_<horodatage>/ et renvoie le resultat."""
+        self.session_dir = SESSIONS_DIR / f"chargen_{time.strftime('%Y%m%d_%H%M%S')}"
+        self._log_path = self.session_dir / CHARGEN_JOURNAL_NAME
+        print(f"[CHARGEN] Journal : {self._log_path}", flush=True)
+        result = self._run()
+        try:
+            (self.session_dir / CHARGEN_RESULT_NAME).write_text(
+                json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        return result
+
+    def _log(self, event: str, **payload: Any) -> None:
+        """Ajoute une ligne JSON au journal de la creation (best-effort, jamais bloquant)."""
+        if getattr(self, "_log_path", None) is None:
+            return
+        try:
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            with self._log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, **payload}, ensure_ascii=False, default=str) + "\n")
+        except Exception:
+            pass
+
+    def _run(self) -> dict[str, Any]:
+        use_live = (not self.dry_run) and (self.driver_adapter is None)
+        self._log("start", live=use_live, dry_run=self.dry_run, max_steps=self.max_steps, build=self.build)
+        driver_mod: Any = None
+        remote_url: str | None = None
+        if use_live:
+            import kotor2_driver as driver_mod  # type: ignore[no-redef]
+            import requests
+
+            remote_url = driver_mod.resolve_remote_url("auto")
+            # 1. Verifier si KotOR 2 tourne ; sinon le lancer automatiquement via le driver
+            win = None
+            if remote_url:
+                st = requests.get(f"{remote_url}/status", timeout=5).json()
+                win = st.get("window")
+            else:
+                win = driver_mod.find_kotor2_window()
+
+            self._log("observe_start", window=win, remote_url=remote_url)
+            if not win:
+                print("[CHARGEN] KotOR 2 ferme : lancement via Steam / driver...", flush=True)
+                self._log("launch_game")
+                if remote_url:
+                    r = requests.post(f"{remote_url}/launch", json={"timeout": 60.0, "min_width": 800}, timeout=70)
+                    r.raise_for_status()
+                else:
+                    import os
+
+                    os.startfile("steam://rungameid/208580")  # type: ignore[attr-defined]
+                time.sleep(2.5)
+                print("[CHARGEN] Attente du menu principal (passage des intros)...", flush=True)
+                # Passer les videos d'intro Aspyr jusqu'au menu principal
+                deadline = time.monotonic() + 45.0
+                while time.monotonic() < deadline:
+                    try:
+                        img_wait = driver_mod.do_capture(grid=False, focus=True, remote_url=remote_url)
+                        if driver_mod.is_main_menu_image(img_wait):
+                            time.sleep(1.0)
+                            break
+                        driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
+                    except Exception:
+                        pass
+                    time.sleep(1.2)
+
+        history: list[str] = []
+        last_gs: dict[str, Any] = {}
+        backend_errors = 0
+        # Centre de reflexion (nid Sondeur) : memoire d'interface et detection de stagnation.
+        ui_knowledge = getattr(self.driver_adapter, "ui_knowledge", None) or UIKnowledge()
+        sondeur_notes: list[str] = []
+        sondeur_runs = 0
+        prev_img: Any = None
+        last_action_sig = ""
+        action_repeat_count = 0
+
+        def _screen_still(before: Any, after: Any) -> bool:
+            try:
+                import kotor2_driver as _drv  # type: ignore[no-redef]
+
+                return _drv.compute_screen_diff_pct(before, after, center_only=True) < SCREEN_STILL_PCT
+            except Exception:
+                return False
+
+        def _run_sondeur(objective: str, first_key: str = "", step_idx: int = 0) -> None:
+            nonlocal sondeur_runs, prev_img
+            sondeur_mod = load_nest_module("Sondeur", "content/probe_agent.py")
+            probe_driver = getattr(self.driver_adapter, "probe_driver", None) if self.driver_adapter is not None else None
+            if probe_driver is None and use_live:
+                probe_driver = sondeur_mod.LiveProbeDriver(driver_mod, remote_url)
+            if probe_driver is None:
+                probe_driver = sondeur_mod.DryProbeDriver()
+            self._log("sondeur_start", step=step_idx, objective=objective, first_key=first_key)
+            try:
+                res = sondeur_mod.explore_screen(
+                    self.backend,
+                    objective=objective,
+                    probe_driver=probe_driver,
+                    knowledge=ui_knowledge,
+                    max_probes=self.max_probes,
+                    first_key=first_key,
+                    session_id=f"chargen_{time.strftime('%Y%m%d_%H%M%S')}_step{step_idx}",
+                )
+            except Exception as exc:
+                self._log("sondeur_error", step=step_idx, error=str(exc))
+                return
+            sondeur_runs += 1
+            self._log(
+                "sondeur_end",
+                step=step_idx,
+                status=res.get("status"),
+                probes=res.get("probes"),
+                learned=res.get("learned"),
+                history=res.get("history"),
+            )
+            gained = str(res.get("knowledge_text") or "").strip()
+            if res.get("summary"):
+                gained = (gained + "\n" if gained else "") + f"Marche a suivre : {res['summary']}"
+            if gained:
+                sondeur_notes.append(gained)
+            prev_img = None
+
+        for step_idx in range(1, self.max_steps + 1):
+            if STOP_REQUEST_PATH.is_file():
+                self._log("stop", step=step_idx)
+                return {
+                    "ok": False,
+                    "steps": step_idx - 1,
+                    "status": "STOPPED_BY_USER",
+                    "build": self.build,
+                    "game_state": last_gs,
+                    "history": history,
+                }
+            img: Any = None
+            ui_mode = "CHARGEN"
+            if self.driver_adapter is not None and hasattr(self.driver_adapter, "observe"):
+                obs = self.driver_adapter.observe() or {}
+                last_gs = dict(obs.get("game_state") or {})
+                ui_mode = str(obs.get("ui_mode") or "CHARGEN")
+                img = obs.get("image")
+            elif use_live:
+                last_gs = driver_mod.read_game_state()
+                try:
+                    img = driver_mod.capture_crop_hd(region="full_1024", focus=True, remote_url=remote_url)
+                except Exception:
+                    img = None
+                ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+            else:
+                last_gs = {"fresh": False, "ingame": False, "leader_valid": False, "module": ""}
+                ui_mode = "MAIN_MENU" if step_idx == 1 else "CHARGEN"
+
+            known_text = ""
+            if img is not None:
+                try:
+                    entry, _dist = ui_knowledge.match(img)
+                    known_text = UIKnowledge.format_for_prompt(entry)
+                    # Stagnation : la meme action repetee sans que l'ecran bouge -> on demande au Sondeur.
+                    if not _screen_still(prev_img, img):
+                        action_repeat_count = 0
+                    elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
+                        self._log("stagnation", step=step_idx, action=last_action_sig, count=action_repeat_count)
+                        _run_sondeur(
+                            "Comprendre l'ecran de creation affiche (etapes visees : attributs "
+                            f"{json.dumps(self.build.get('attributes') or {}, ensure_ascii=False)}, competences, don, nom).",
+                            step_idx=step_idx,
+                        )
+                        action_repeat_count = 0
+                        continue
+                except Exception as exc:
+                    self._log("knowledge_error", step=step_idx, error=str(exc))
+                prev_img = img
+
+            # Ne jamais conclure INGAME_READY sur un game_state.txt perime (fresh=False) !
+            is_fresh = last_gs.get("fresh", True) if not use_live else bool(last_gs.get("fresh"))
+            self._log("step", step=step_idx, max_steps=self.max_steps, ui_mode=ui_mode, game_state=_gs_brief(last_gs))
+            if is_fresh and last_gs.get("ingame") is True and last_gs.get("leader_valid") is True:
+                self._log("ingame_ready", step=step_idx, game_state=_gs_brief(last_gs))
+                return {
+                    "ok": True,
+                    "steps": step_idx,
+                    "status": "INGAME_READY",
+                    "build": self.build,
+                    "game_state": last_gs,
+                    "history": history,
+                }
+
+            # Raccourci deterministe sur le menu principal (evite un prefill vision de 2 min juste pour cliquer Nouvelle partie)
+            if use_live and ui_mode == "MAIN_MENU":
+                print(f"[CHARGEN] Pas {step_idx}/{self.max_steps} | MAIN_MENU detecte -> macro new_game directe", flush=True)
+                self._log("main_menu_shortcut", step=step_idx, macro="new_game")
+                driver_mod.run_ui_macro("new_game", remote_url=remote_url)
+                history.append("macro(new_game)")
+                continue
+
+            user_prompt = "\n\n".join(
+                [
+                    f"PAS CREATION : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
+                    f"BUILD CIBLE :\n{json.dumps(self.build, ensure_ascii=False, indent=2)}",
+                    f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
+                    "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
+                    f"ECRAN CONNU (effets de touches deja mesures sur cet ecran) :\n{known_text}" if known_text else "",
+                    *sondeur_notes,
+                    "Retourne uniquement le JSON strict attendu.",
+                ]
+            )
+            t_call = time.monotonic()
+            try:
+                decision = self._call_backend(user_prompt, image=img)
+            except Exception as exc:
+                # Ex. HTTP 500 de Basalt (garde RAM franchie) : on journalise, on reessaie, sans faire planter la creation.
+                backend_errors += 1
+                self._log("backend_error", step=step_idx, ui_mode=ui_mode, error=str(exc), consecutive=backend_errors)
+                if backend_errors >= MAX_BACKEND_ERRORS:
+                    self._log("backend_give_up", step=step_idx, error=str(exc))
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "BACKEND_ERROR",
+                        "error": str(exc),
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+                time.sleep(2.0)
+                continue
+            backend_errors = 0
+            actions = decision.get("actions") or []
+            if not isinstance(actions, list):
+                actions = []
+            self._log(
+                "decision",
+                step=step_idx,
+                ui_mode=ui_mode,
+                model_step=decision.get("step"),
+                thought=decision.get("thought"),
+                actions=actions,
+                backend_s=round(time.monotonic() - t_call, 1),
+            )
+            print(
+                f"[CHARGEN] Pas {step_idx}/{self.max_steps} | mode={ui_mode} | step={decision.get('step')} | actions={actions}",
+                flush=True,
+            )
+
+            for act in actions[:3]:
+                if not isinstance(act, dict):
+                    continue
+                name = str(act.get("action") or "").strip().lower()
+                args = act.get("args") if isinstance(act.get("args"), dict) else {}
+                history.append(f"{name}({args.get('name') or args.get('text') or args.get('key') or ''})")
+
+                if name == "probe":
+                    # Demande explicite au centre de reflexion : tester une touche et en conclure l'effet.
+                    _run_sondeur(
+                        str(args.get("goal") or "Comprendre l'ecran de creation affiche et comment agir dessus au clavier."),
+                        first_key=str(args.get("key") or ""),
+                        step_idx=step_idx,
+                    )
+                    self._log("action_done", step=step_idx, action=name)
+                    break
+
+                if name == "done":
+                    # Un "done" du modele n'est accepte que si la telemettrie confirme l'entree en jeu.
+                    if not is_in_game(last_gs):
+                        history[-1] = "done_refuse(hors partie)"
+                        self._log("done_refused", step=step_idx, ui_mode=ui_mode, game_state=_gs_brief(last_gs))
+                        break
+                    self._log("done", step=step_idx, game_state=_gs_brief(last_gs))
+                    return {
+                        "ok": True,
+                        "steps": step_idx,
+                        "status": "DONE",
+                        "summary": str(args.get("summary") or decision.get("thought") or "Personnage cree."),
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+
+                t_act = time.monotonic()
+                self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)
+                try:
+                    if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
+                        self.driver_adapter.execute(name, args)
+                    elif use_live:
+                        if name == "macro":
+                            driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
+                        elif name == "click":
+                            driver_mod.do_click(
+                                float(args.get("x", 512)),
+                                float(args.get("y", 384)),
+                                double=bool(args.get("double", False)),
+                                remote_url=remote_url,
+                            )
+                        elif name == "press":
+                            driver_mod.do_press(str(args.get("key", "enter")), remote_url=remote_url)
+                        elif name == "type_text":
+                            driver_mod.do_type_text(
+                                str(args.get("text", self.build["name"])),
+                                clear_first=bool(args.get("clear_first", True)),
+                                remote_url=remote_url,
+                            )
+                        elif name == "wait":
+                            time.sleep(min(8.0, max(0.2, float(args.get("seconds", 1.5)))))
+                except Exception as exc:
+                    history[-1] = f"{name}(ERREUR: {exc})"
+                    self._log("action_error", step=step_idx, action=name, error=str(exc), action_s=round(time.monotonic() - t_act, 2))
+                    continue
+                self._log("action_done", step=step_idx, action=name, action_s=round(time.monotonic() - t_act, 2))
+                # Suivi de stagnation : meme action repetee alors que l'ecran ne bouge pas.
+                sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                if name in ("wait", "done"):
+                    continue
+                if sig == last_action_sig:
+                    action_repeat_count += 1
+                else:
+                    last_action_sig = sig
+                    action_repeat_count = 1
+
+        self._log("max_steps_reached", steps=self.max_steps, game_state=_gs_brief(last_gs))
+        return {
+            "ok": False,
+            "steps": self.max_steps,
+            "status": "MAX_STEPS_REACHED",
+            "build": self.build,
+            "game_state": last_gs,
+            "history": history,
+        }

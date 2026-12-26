@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kotor2-autoplay — Superviseur de relais</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-alt: #182131;
+      --border: #25324a;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --accent: #4f9cf9;
+      --ok: #2ecc71;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 20px;
+      background: radial-gradient(circle at top right, #162238 0%, var(--bg) 52%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 20px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: 0.01em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin-top: 2px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .stop-btn {
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fecaca;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .stop-btn:hover {
+      background: rgba(239, 68, 68, 0.28);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.active { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--danger); }
+
+    .grid-top {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+
+    .card-label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .card-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      line-height: 1.25;
+      word-break: break-word;
+    }
+
+    .card-meta {
+      margin-top: 6px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .bar-track {
+      height: 8px;
+      border-radius: 999px;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      margin-top: 10px;
+    }
+
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), #7dd3fc);
+      transition: width 0.35s ease;
+    }
+
+    .bar-fill.vram {
+      background: linear-gradient(90deg, #a78bfa, var(--accent));
+    }
+
+    .notice {
+      display: none;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid #6b4e16;
+      background: rgba(245, 158, 11, 0.12);
+      color: #fde68a;
+      font-size: 0.9rem;
+    }
+
+    .notice.show { display: block; }
+
+    .timeline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    .step {
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      min-width: 140px;
+    }
+
+    .step.current {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(79, 156, 249, 0.35);
+    }
+
+    .step-agent {
+      font-weight: 700;
+      font-size: 0.92rem;
+    }
+
+    .step-sub {
+      font-size: 0.76rem;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-top: 3px;
+    }
+
+    .arrow {
+      color: var(--muted);
+      font-size: 1.1rem;
+      font-family: var(--mono);
+    }
+
+    .report-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+
+    .report-grid.with-shot {
+      grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.9fr);
+    }
+
+    @media (max-width: 860px) {
+      .report-grid.with-shot {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .shot-card {
+      display: none;
+    }
+
+    .shot-card.show {
+      display: block;
+    }
+
+    .shot-img {
+      display: block;
+      width: 100%;
+      height: auto;
+      margin-top: 8px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0d1320;
+    }
+
+    .report-pre {
+      margin: 8px 0 0 0;
+      padding: 14px;
+      border-radius: 10px;
+      background: #0d1320;
+      border: 1px solid var(--border);
+      color: #dbe7f8;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      max-height: 460px;
+      overflow: auto;
+    }
+
+    footer {
+      color: var(--muted);
+      font-size: 0.78rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 0 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Kotor2-autoplay — Superviseur de relais séquentiel</h1>
+        <div class="subtitle">Surveillance passive en lecture seule (rafraîchissement toutes les 3 s)</div>
+      </div>
+      <div class="header-actions">
+        <button class="stop-btn" id="stopBtn" type="button" title="Arrêt propre immédiat (également accessible par F12 ou Pause)">
+          Arrêt propre (F12 / Pause)
+        </button>
+        <div class="badge" id="statusBadge">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">Initialisation…</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="notice" id="noticeBox"></div>
+
+    <section class="grid-top">
+      <div class="card">
+        <div class="card-label">Verrou exclusif</div>
+        <div class="card-value" id="activeAgent">—</div>
+        <div class="card-meta" id="lockMeta">En attente de relay_status.json</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">RAM système</div>
+        <div class="card-value" id="ramValue">—</div>
+        <div class="bar-track"><div class="bar-fill" id="ramBar"></div></div>
+        <div class="card-meta" id="ramMeta">Aucune mesure</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">VRAM GPU</div>
+        <div class="card-value" id="vramValue">—</div>
+        <div class="bar-track"><div class="bar-fill vram" id="vramBar"></div></div>
+        <div class="card-meta" id="vramMeta">Aucune mesure</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">Cycle / Relais</div>
+        <div class="card-value" id="relayStep">—</div>
+        <div class="card-meta" id="relayMeta">Pas encore de passage</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-label">Timeline des passages de relais séquentiels</div>
+      <div class="timeline" id="timeline">
+        <div class="step">
+          <div class="step-agent">Aucun événement</div>
+          <div class="step-sub">Joueur → Resolveur → Spécialiste</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="report-grid" id="reportGrid">
+      <section class="card">
+        <div class="card-label">Dernier rapport (Markdown brut)</div>
+        <pre class="report-pre" id="reportContent">Aucun rapport disponible pour le moment.</pre>
+      </section>
+
+      <section class="card shot-card" id="shotCard">
+        <div class="card-label">Dernière capture d'escalade (1024×768)</div>
+        <img class="shot-img" id="shotImg" alt="Capture d'escalade KotOR 2" />
+        <div class="card-meta" id="shotMeta">logs/runtime/latest_shot.png</div>
+      </section>
+    </div>
+
+    <footer>
+      <span id="sourcePaths">Sources : /.trieste/project/logs/runtime/relay_status.json · latest_report.md · latest_shot.png</span>
+      <span id="lastUpdate">Dernière mise à jour : —</span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const STATUS_URL = "/.trieste/project/logs/runtime/relay_status.json";
+      const REPORT_URL = "/.trieste/project/logs/runtime/latest_report.md";
+      const SHOT_URL = "/.trieste/project/logs/runtime/latest_shot.png";
+      const DRIVER_STOP_URL = "http://127.0.0.1:8081/stop";
+      const POLL_MS = 3000;
+      let lastShotToken = "";
+
+      const el = {
+        stopBtn: document.getElementById("stopBtn"),
+        statusDot: document.getElementById("statusDot"),
+        statusText: document.getElementById("statusText"),
+        noticeBox: document.getElementById("noticeBox"),
+        activeAgent: document.getElementById("activeAgent"),
+        lockMeta: document.getElementById("lockMeta"),
+        ramValue: document.getElementById("ramValue"),
+        ramBar: document.getElementById("ramBar"),
+        ramMeta: document.getElementById("ramMeta"),
+        vramValue: document.getElementById("vramValue"),
+        vramBar: document.getElementById("vramBar"),
+        vramMeta: document.getElementById("vramMeta"),
+        relayStep: document.getElementById("relayStep"),
+        relayMeta: document.getElementById("relayMeta"),
+        timeline: document.getElementById("timeline"),
+        reportGrid: document.getElementById("reportGrid"),
+        reportContent: document.getElementById("reportContent"),
+        shotCard: document.getElementById("shotCard"),
+        shotImg: document.getElementById("shotImg"),
+        shotMeta: document.getElementById("shotMeta"),
+        lastUpdate: document.getElementById("lastUpdate")
+      };
+
+      function setBadge(kind, text) {
+        el.statusDot.className = "dot " + kind;
+        el.statusText.textContent = text;
+      }
+
+      function showNotice(msg) {
+        if (!msg) {
+          el.noticeBox.className = "notice";
+          el.noticeBox.textContent = "";
+          return;
+        }
+        el.noticeBox.className = "notice show";
+        el.noticeBox.textContent = msg;
+      }
+
+      function clampPct(v) {
+        if (typeof v !== "number" || !isFinite(v)) return 0;
+        return Math.max(0, Math.min(100, v));
+      }
+
+      function formatMem(used, total, pct) {
+        if (typeof used === "number" && typeof total === "number" && total > 0) {
+          const p = typeof pct === "number" ? pct : (used / total) * 100;
+          return {
+            main: used.toFixed(1) + " / " + total.toFixed(1) + " Go",
+            pct: clampPct(p),
+            meta: clampPct(p).toFixed(0) + " % utilisé"
+          };
+        }
+        if (typeof pct === "number") {
+          return {
+            main: clampPct(pct).toFixed(0) + " %",
+            pct: clampPct(pct),
+            meta: "Pourcentage rapporté"
+          };
+        }
+        return { main: "—", pct: 0, meta: "Aucune mesure" };
+      }
+
+      function clearChildren(node) {
+        while (node.firstChild) node.removeChild(node.firstChild);
+      }
+
+      function renderTimeline(data) {
+        clearChildren(el.timeline);
+        const events = Array.isArray(data.events)
+          ? data.events
+          : (Array.isArray(data.timeline)
+            ? data.timeline
+            : (Array.isArray(data.relays) ? data.relays : (Array.isArray(data.history) ? data.history : [])));
+
+        if (!events.length) {
+          const placeholder = document.createElement("div");
+          placeholder.className = "step";
+          const a = document.createElement("div");
+          a.className = "step-agent";
+          a.textContent = data.active_agent || "Libre";
+          const s = document.createElement("div");
+          s.className = "step-sub";
+          s.textContent = "Aucun passage enregistré";
+          placeholder.appendChild(a);
+          placeholder.appendChild(s);
+          el.timeline.appendChild(placeholder);
+          return;
+        }
+
+        const recent = events.slice(-10);
+        recent.forEach(function (ev, idx) {
+          if (idx > 0) {
+            const arr = document.createElement("div");
+            arr.className = "arrow";
+            arr.textContent = "→";
+            el.timeline.appendChild(arr);
+          }
+          const box = document.createElement("div");
+          box.className = "step" + (idx === recent.length - 1 ? " current" : "");
+          if (ev && ev.reason) {
+            box.title = String(ev.reason);
+          }
+
+          const title = document.createElement("div");
+          title.className = "step-agent";
+          if (typeof ev === "string") {
+            title.textContent = ev;
+          } else {
+            const fromA = ev.from_nest || ev.from || ev.sender || ev.agent || "?";
+            const toA = ev.to_nest || ev.to || ev.receiver || "";
+            title.textContent = toA ? (fromA + " → " + toA) : fromA;
+          }
+
+          const sub = document.createElement("div");
+          sub.className = "step-sub";
+          if (typeof ev === "object" && ev !== null) {
+            const parts = [];
+            if (ev.seq !== undefined) parts.push("#" + ev.seq);
+            if (ev.status) parts.push(String(ev.status));
+            const ts = ev.created_at || ev.timestamp;
+            if (ts) parts.push(String(ts).slice(11, 19));
+            sub.textContent = parts.join(" · ") || "relais";
+          } else {
+            sub.textContent = "étape " + (idx + 1);
+          }
+
+          box.appendChild(title);
+          box.appendChild(sub);
+          el.timeline.appendChild(box);
+        });
+      }
+
+      function mibToGib(mib) {
+        return (typeof mib === "number" && isFinite(mib)) ? (mib / 1024) : undefined;
+      }
+
+      function updateShotPreview(token) {
+        if (!token || token === lastShotToken) return;
+        const probe = new Image();
+        const url = SHOT_URL + "?t=" + encodeURIComponent(token);
+        probe.onload = function () {
+          lastShotToken = token;
+          el.shotImg.src = url;
+          el.shotCard.className = "card shot-card show";
+          el.reportGrid.className = "report-grid with-shot";
+          el.shotMeta.textContent = "Capture " + probe.naturalWidth + "×" + probe.naturalHeight + " · màj " + String(token).slice(11, 19);
+        };
+        probe.onerror = function () {
+          el.shotCard.className = "card shot-card";
+          el.reportGrid.className = "report-grid";
+        };
+        probe.src = url;
+      }
+
+      function renderStatus(data) {
+        const agent = data.active_agent || data.current_agent || null;
+        const locked = Boolean(data.lock_held || data.locked || agent);
+        if (locked) {
+          setBadge("active", "Agent actif : " + (agent || "inconnu"));
+          el.activeAgent.textContent = agent || "Verrouillé";
+          el.lockMeta.textContent = "Verrou exclusif actif (1 agent max)";
+        } else {
+          setBadge("ok", "Libre (aucun agent actif)");
+          el.activeAgent.textContent = "LIBRE";
+          el.lockMeta.textContent = data.session_id ? ("Session " + data.session_id) : "Aucun verrou détenu";
+        }
+
+        const mem = data.memory || {};
+        const ram = data.ram || {};
+        const ramUsedGb = mibToGib(mem.ram_used_mib) ?? (data.ram_used_gb !== undefined ? data.ram_used_gb : ram.used_gb);
+        const ramTotalGb = mibToGib(mem.ram_total_mib) ?? (data.ram_total_gb !== undefined ? data.ram_total_gb : ram.total_gb);
+        const ramPct = mem.ram_load_pct ?? (data.ram_percent !== undefined ? data.ram_percent : ram.percent);
+        const ramFmt = formatMem(ramUsedGb, ramTotalGb, ramPct);
+        el.ramValue.textContent = ramFmt.main;
+        el.ramBar.style.width = ramFmt.pct + "%";
+        el.ramMeta.textContent = mem.ram_free_mib !== undefined
+          ? (ramFmt.meta + " · " + (mem.ram_free_mib / 1024).toFixed(1) + " Go libres")
+          : ramFmt.meta;
+
+        const vram = data.vram || {};
+        const vramUsedGb = mibToGib(mem.vram_used_mib) ?? (data.vram_used_gb !== undefined ? data.vram_used_gb : vram.used_gb);
+        const vramTotalGb = mibToGib(mem.vram_total_mib) ?? (data.vram_total_gb !== undefined ? data.vram_total_gb : vram.total_gb);
+        const vramPct = data.vram_percent !== undefined ? data.vram_percent : vram.percent;
+        const vramFmt = formatMem(vramUsedGb, vramTotalGb, vramPct);
+        el.vramValue.textContent = vramFmt.main;
+        el.vramBar.style.width = vramFmt.pct + "%";
+        el.vramMeta.textContent = mem.vram_free_mib !== undefined
+          ? (vramFmt.meta + " · " + (mem.vram_free_mib / 1024).toFixed(1) + " Go libres")
+          : vramFmt.meta;
+
+        const events = Array.isArray(data.events) ? data.events : [];
+        const lastEv = events.length ? events[events.length - 1] : null;
+        const seq = lastEv && lastEv.seq !== undefined
+          ? ("#" + lastEv.seq + " · " + (lastEv.status || "OK"))
+          : (data.relay_count !== undefined ? data.relay_count : (data.step !== undefined ? data.step : "—"));
+        el.relayStep.textContent = String(seq);
+        const metaParts = [];
+        if (lastEv && lastEv.incident_id) metaParts.push(lastEv.incident_id);
+        else if (data.session_id) metaParts.push("Session " + data.session_id);
+        if (data.updated_at) metaParts.push("Màj " + String(data.updated_at).slice(11, 19));
+        el.relayMeta.textContent = metaParts.join(" · ") || data.state || data.status || "En cours";
+
+        renderTimeline(data);
+        updateShotPreview(data.updated_at || (lastEv && lastEv.created_at) || "");
+      }
+
+      async function poll() {
+        let notices = [];
+        try {
+          const resp = await fetch(STATUS_URL, { cache: "no-store" });
+          if (resp.status === 403) {
+            setBadge("warn", "Consentement lecture requis");
+            notices.push("Autorisez la lecture du projet dans la barre Trieste (403 sur relay_status.json).");
+          } else if (resp.status === 404) {
+            setBadge("warn", "En attente d'exécution");
+            el.activeAgent.textContent = "LIBRE";
+            el.lockMeta.textContent = "logs/runtime/relay_status.json non créé";
+          } else if (resp.ok) {
+            const data = await resp.json();
+            renderStatus(data);
+          } else {
+            setBadge("err", "Erreur HTTP " + resp.status);
+          }
+        } catch (_err) {
+          setBadge("warn", "Hors ligne / non autorisé");
+          notices.push("Impossible de lire relay_status.json pour le moment.");
+        }
+
+        try {
+          const rep = await fetch(REPORT_URL, { cache: "no-store" });
+          if (rep.ok) {
+            const text = await rep.text();
+            el.reportContent.textContent = text || "(Rapport vide)";
+          } else if (rep.status === 403) {
+            el.reportContent.textContent = "Accès en attente du consentement de lecture Trieste (403).";
+          } else if (rep.status === 404) {
+            el.reportContent.textContent = "logs/runtime/latest_report.md non encore généré.";
+          }
+        } catch (_err) {
+          // On conserve le dernier contenu affiché
+        }
+
+        showNotice(notices.join(" "));
+        el.lastUpdate.textContent = "Dernière mise à jour : " + new Date().toLocaleTimeString("fr-FR");
+      }
+
+      el.stopBtn.addEventListener("click", async function () {
+        try {
+          const resp = await fetch(DRIVER_STOP_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reason: "dashboard:stop_btn" })
+          });
+          if (resp.ok) {
+            setBadge("warn", "Arrêt propre demandé");
+            showNotice("Arrêt propre déclenché : les injections clavier/souris sont immédiatement bloquées, les touches relâchées et le jeu remis en pause.");
+          } else {
+            showNotice("Le serveur pilote (:8081) a répondu HTTP " + resp.status + ".");
+          }
+        } catch (_err) {
+          showNotice("Serveur pilote (:8081) injoignable. Utilise F12 / Pause ou 'python -B autoplay.py stop'.");
+        }
+      });
+
+      poll();
+      setInterval(poll, POLL_MS);
+    })();
+  </script>
+</body>
+</html>
