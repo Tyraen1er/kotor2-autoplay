@@ -125,6 +125,7 @@ class LevelUpController:
         prev_img: Any = None
         last_action_sig = ""
         action_repeat_count = 0
+        backend_errors = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
             if before is None or after is None:
@@ -210,6 +211,8 @@ class LevelUpController:
                     known_text = UIKnowledge.format_for_prompt(entry)
                     if not _screen_still(prev_img, img):
                         action_repeat_count = 0
+                        if prev_img is not None:
+                            sondeur_notes.clear()
                     elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
@@ -242,7 +245,22 @@ class LevelUpController:
                 ]
             )
             user_prompt = "\n\n".join(prompt_parts)
-            decision = self._call_backend(user_prompt, image=img)
+            try:
+                decision = self._call_backend(user_prompt, image=img)
+                backend_errors = 0
+            except Exception as exc:
+                backend_errors += 1
+                if backend_errors >= 2:
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "BACKEND_ERROR",
+                        "error": str(exc),
+                        "plan": self.plan,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+                continue
             actions = decision.get("actions") or []
             if not isinstance(actions, list):
                 actions = []
@@ -274,8 +292,8 @@ class LevelUpController:
                 if name == "probe":
                     if sondeur_runs < MAX_SONDEUR_RUNS:
                         _run_sondeur(
-                            str(args.get("objective") or "Explorer cet ecran de montee de niveau."),
-                            first_key=str(args.get("first_key") or ""),
+                            str(args.get("objective") or args.get("goal") or "Explorer cet ecran de montee de niveau."),
+                            first_key=str(args.get("first_key") or args.get("key") or ""),
                             step_idx=step_idx,
                         )
                     break

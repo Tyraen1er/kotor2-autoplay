@@ -1965,6 +1965,154 @@ class TestAutoplaySystem(unittest.TestCase):
             shutil.rmtree(sdir, ignore_errors=True)
             STOP_REQUEST_PATH.unlink(missing_ok=True)
 
+    def test_audit_pass2_specialist_call_tool_npc_and_resilience(self) -> None:
+        """Verifie les 6 corrections de la passe 2 (call_tool imbrique, filtre PNJ/compagnons, retry Basalt, resilience LLM, auto-pause macro)."""
+        import shutil
+        from unittest import mock
+
+        import driver.kotor2_driver as drv
+        from core.basalt_manager import BasaltHTTPBackend
+        from core.handoff import HandoffReport
+        from core.specialist_runner import load_nest_module, run_specialist_turn
+
+        tmp = Path(tempfile.mkdtemp(prefix="k2_audit2_"))
+        try:
+            # 1. specialist_runner accepte call_tool imbrique {"call_tool": {"name": ..., "args": ...}}
+            class NestedToolBackend:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    del kwargs
+                    self.calls += 1
+                    if self.calls == 1:
+                        return {
+                            "thought": "Diagnostic blocage",
+                            "call_tool": {
+                                "name": "diagnose_movement_block",
+                                "args": {"positions_xy": [[0.0, 0.0], [0.1, 0.0], [0.05, 0.05]], "solo_mode": False},
+                            },
+                        }
+                    return {
+                        "thought": "Conclu",
+                        "diagnosis": "Compagnon bloque le couloir.",
+                        "recommendation": "Activer le mode Solo.",
+                        "actions_for_player": ["toggle_solo"],
+                    }
+
+            rep_nav = run_specialist_turn(
+                "Navigation",
+                NestedToolBackend(),
+                HandoffReport(session_id="s_nested", seq=1, from_nest="Resolveur", to_nest="Navigation", incident_id="inc-n1", question="Blocage"),
+                session_id="s_nested",
+                next_seq=2,
+                dry_run=True,
+            )
+            self.assertEqual(rep_nav.status, "RESPONSE")
+            self.assertEqual(len(rep_nav.data["tool_calls"]), 1)
+            self.assertEqual(rep_nav.data["tool_calls"][0]["call_tool"], "diagnose_movement_block")
+            self.assertTrue(rep_nav.data["tool_calls"][0]["result"]["ok"])
+
+            # 2. NpcInteractionTracker filtre compagnons actifs et creatures sans conversation
+            npc_mod = load_nest_module("Joueur", "content/npc_tracker.py")
+            tracker = npc_mod.NpcInteractionTracker("s_npc", sessions_dir=tmp)
+            pois = [
+                {"kind": "npc", "tag": "atton", "name": "Atton", "x": 1.0, "y": 1.0, "conversation": "atton"},
+                {"kind": "npc", "tag": "droid_prop", "name": "Droide", "x": 1.5, "y": 1.0, "conversation": ""},
+                {"kind": "npc", "tag": "kreia_npc", "name": "Kreia", "x": 3.0, "y": 1.0, "conversation": "kreia_dlg"},
+            ]
+            found = tracker.find_nearby_unspoken_npc(
+                pois,
+                "101per",
+                0.0,
+                0.0,
+                max_dist=6.0,
+                party_names={"Atton"},
+                require_conversation=True,
+            )
+            self.assertIsNotNone(found)
+            self.assertEqual(found["tag"], "kreia_npc")
+
+            # 3. BasaltHTTPBackend : retry 1x sur JSON tronque avec max_tokens augmente + 768 par defaut pour Joueur
+            sent_payloads: list[dict[str, Any]] = []
+
+            class FakeResp:
+                def __init__(self, status_code: int, content: str) -> None:
+                    self.status_code = status_code
+                    self._content = content
+
+                def raise_for_status(self) -> None:
+                    if self.status_code >= 400:
+                        raise RuntimeError(f"HTTP {self.status_code}")
+
+                def json(self) -> dict[str, Any]:
+                    return {"choices": [{"message": {"content": self._content}}]}
+
+            responses = [
+                FakeResp(200, "<think>long raisonnement tronque sans accolade"),
+                FakeResp(200, '{"thought": "ok", "actions": []}'),
+            ]
+            backend_http = BasaltHTTPBackend(base_url="http://127.0.0.1:8080")
+
+            def fake_post(_url: str, json: dict[str, Any], timeout: float) -> FakeResp:
+                del _url, timeout
+                sent_payloads.append(dict(json))
+                return responses.pop(0)
+
+            with mock.patch.object(backend_http._session, "post", side_effect=fake_post):
+                out_json = backend_http.chat_json("sys", "usr", agent_name="Joueur")
+            self.assertEqual(out_json["thought"], "ok")
+            self.assertEqual(sent_payloads[0]["max_tokens"], 768)
+            self.assertEqual(sent_payloads[1]["max_tokens"], 1280)
+
+            # 4. Resilience LLM : Resolveur, Specialist, DialogueController et LevelUpController ne plantent pas sur erreur backend
+            class BoomBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    raise RuntimeError("Basalt HTTP 500")
+
+            solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
+            s_rep = solver_mod.run_solver_turn(
+                BoomBackend(),
+                HandoffReport(session_id="s_boom", seq=1, from_nest="Joueur", to_nest="Resolveur", status="ESCALATE", reason="test"),
+                session_id="s_boom",
+                next_seq=2,
+                dry_run=True,
+            )
+            self.assertEqual(s_rep.status, "RESUME")
+            self.assertEqual(s_rep.to_nest, "Joueur")
+
+            sp_rep = run_specialist_turn(
+                "Navigation",
+                BoomBackend(),
+                HandoffReport(session_id="s_boom", seq=2, from_nest="Resolveur", to_nest="Navigation", status="CONSULT"),
+                session_id="s_boom",
+                next_seq=3,
+                dry_run=True,
+            )
+            self.assertEqual(sp_rep.status, "RESPONSE")
+            self.assertIn("Erreur", sp_rep.reason)
+
+            dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
+            d_res = dlg_mod.DialogueController(BoomBackend(), max_turns=3, dry_run=True).run()
+            self.assertEqual(d_res["status"], "BACKEND_ERROR")
+
+            lvl_mod = load_nest_module("Joueur", "content/levelup_controller.py")
+            l_res = lvl_mod.LevelUpController(BoomBackend(), max_steps=3, dry_run=True).run()
+            self.assertEqual(l_res["status"], "BACKEND_ERROR")
+
+            # 5. Macro equip_slot tolere une auto-pause durant heartbeat sans lever d'exception
+            with (
+                mock.patch.object(drv, "do_press"),
+                mock.patch.object(drv, "do_click"),
+                mock.patch.object(drv.time, "sleep"),
+                mock.patch.object(drv, "heartbeat", side_effect=RuntimeError("Heartbeat interrompu par une auto-pause apres 2.1 s.")),
+            ):
+                eq_res = drv.run_ui_macro("equip_slot", args={"slot": "arme_droite", "row": 2})
+            self.assertTrue(eq_res["ok"])
+            self.assertTrue(eq_res["heartbeat_auto_paused"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

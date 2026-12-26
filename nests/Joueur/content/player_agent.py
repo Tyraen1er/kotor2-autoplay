@@ -514,9 +514,11 @@ def run_player_turn(
         if auto_save_res and auto_save_res.get("ok"):
             action_labels.append(f"auto_save({auto_save_res.get('reason', '')})")
 
-        # 1c. Detection PNJ non hostile proche non encore interroge (en mode exploration hors combat)
+        # 1c. Detection PNJ non hostile proche non encore interroge (en mode exploration hors combat et sans directive)
         if (
             use_live_driver
+            and not directive
+            and not STOP_REQUEST_PATH.is_file()
             and last_ui_mode == "HUD_INGAME"
             and not last_gs.get("combat")
             and last_gs.get("leader_valid")
@@ -527,12 +529,19 @@ def run_player_turn(
                 cur_mod = str(last_gs.get("module") or "").strip().lower()
                 amap = _get_cached_area_map(cur_mod)
                 if amap is not None:
+                    party_names = {
+                        str(m.get("name") or "").strip().lower()
+                        for m in (last_gs.get("party_members") or [])
+                        if isinstance(m, dict) and m.get("name")
+                    }
                     nearby_npc = npc_tracker.find_nearby_unspoken_npc(
                         amap.pois,
                         cur_mod,
                         float(last_gs["x"]),
                         float(last_gs["y"]),
                         max_dist=6.0,
+                        party_names=party_names,
+                        require_conversation=True,
                     )
                     if nearby_npc:
                         npc_id = str(nearby_npc.get("tag") or nearby_npc.get("resref") or nearby_npc.get("name") or "")
@@ -543,9 +552,21 @@ def run_player_turn(
                             max_seconds=8.0,
                             remote_url=remote_url,
                         )
+                        # Dans KotOR 2 : `e` cible, `r` ouvre le dialogue / l'interaction.
                         driver_mod.do_press("e", hold=0.08, remote_url=remote_url)
+                        time.sleep(0.15)
+                        driver_mod.do_press("r", hold=0.08, remote_url=remote_url)
+                        time.sleep(0.6)
                         npc_tracker.mark_spoken(cur_mod, npc_id)
                         action_labels.append(f"talk_npc({npc_id})")
+                        # Rafraichir l'etat/ecran pour que DialogueController (1d) prenne immediatement le relais
+                        last_gs = driver_mod.read_game_state()
+                        try:
+                            img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+                            prev_img = img
+                        except Exception:
+                            img = None
+                        last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
             except Exception:
                 pass
 

@@ -99,10 +99,14 @@ class NpcInteractionTracker:
         leader_x: float,
         leader_y: float,
         max_dist: float = 8.0,
+        *,
+        party_names: set[str] | None = None,
+        require_conversation: bool = False,
     ) -> dict[str, Any] | None:
         lx = float(leader_x)
         ly = float(leader_y)
         limit = float(max_dist)
+        party_low = {_norm(n) for n in (party_names or set()) if _norm(n)}
 
         best: dict[str, Any] | None = None
         best_dist = limit + 1.0
@@ -112,8 +116,16 @@ class NpcInteractionTracker:
                 continue
             if _norm(poi.get("kind")) != "npc":
                 continue
+            if require_conversation and not str(poi.get("conversation") or "").strip():
+                continue
             npc_id = _poi_npc_id(poi)
             if not npc_id or self.has_spoken(module, npc_id):
+                continue
+            if party_low and (
+                _norm(poi.get("name")) in party_low
+                or _norm(poi.get("tag")) in party_low
+                or _norm(npc_id) in party_low
+            ):
                 continue
             try:
                 px = float(poi["x"])

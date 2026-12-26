@@ -20,8 +20,9 @@
    - `feedback_log.txt` capture tous les messages `SendMessageToPC` / Feedback (verrous, montée de niveau, terminaux, codes, Scanner tactique, objets perdus/gagnés, XP).
    - `combat_log.txt` donne les jets d'attaque, DD, sauvegardes, RD/RÉS et dégâts moteur. **Piège** : les chiffres rouges flottants à l'écran sont les dégâts infligés, jamais les PV restants.
 5. **Dialogues & Cinématiques (`DIALOGUE_OR_CUTSCENE`)** :
-   - Dès que des bandes noires letterbox apparaissent ou que `hud_visible == 0` pendant un échange PNJ, **ne pas deviner la réponse à l'aveugle**.
-   - Escalader immédiatement vers `Dialogues-Quetes` via `escalate` (ou suivre la directive précise reçue du `Resolveur` avec `press 1`..`9`).
+   - Dès que des bandes noires letterbox apparaissent ou que `dlg_active=1` / `hud_visible == 0` pendant un échange PNJ, **ne pas deviner la réponse à l'aveugle**.
+   - Utiliser l'action locale `dialogue` (`{"action": "dialogue", "args": {"max_turns": 12}}`, qui passe automatiquement les répliques vocales sans choix et lit les quêtes actives), ou suivre la directive précise reçue du `Resolveur` (`press 1`..`9`).
+   - Escalader vers `Enigmes` / `Dialogues-Quetes` uniquement sur un terminal à code complexe ou un blocage persistant.
    - Ne jamais spammer `1` dans un dialogue narratif important sans directive.
 6. **Sauvegarde rapide (`quicksave`)** :
    - Avant un combat risqué, une porte verrouillée ou une transition de zone, utiliser l'action `macro` `{"name": "quicksave"}` (appui `F4` + vérification du `mtime` de `000000 - QUICKSAVE`).

@@ -303,6 +303,7 @@ class DialogueController:
         fast_advance_streak = 0
         last_fast_text = ""
         tried_by_prompt: dict[str, set[str]] = {}
+        backend_errors = 0
 
         for turn in range(1, self.max_turns + 1):
             if STOP_REQUEST_PATH.is_file():
@@ -424,7 +425,21 @@ class DialogueController:
             )
             user_text = "\n\n".join(prompt_blocks)
             image_mime, image_b64 = _encode_image_b64(full_img, npc_crop, replies_crop)
-            decision = self._call_backend(user_text, image_b64=image_b64, image_mime=image_mime)
+            try:
+                decision = self._call_backend(user_text, image_b64=image_b64, image_mime=image_mime)
+                backend_errors = 0
+            except Exception as exc:
+                backend_errors += 1
+                if backend_errors >= 2:
+                    return {
+                        "ok": False,
+                        "status": "BACKEND_ERROR",
+                        "error": str(exc),
+                        "turns": turn,
+                        "choices_made": choices_made,
+                        "ended_ui_mode": ui_mode,
+                    }
+                continue
 
             thought = str(decision.get("thought") or "").strip()
             action = str(decision.get("action") or "advance").strip().lower()

@@ -434,39 +434,59 @@ class BasaltHTTPBackend:
         effective_max_tokens = (
             int(max_tokens)
             if max_tokens is not None
-            else (512 if agent_name == "Joueur" else 1024)
+            else (768 if agent_name == "Joueur" else 1024)
         )
         effective_effort = reasoning_effort if reasoning_effort is not None else "low"
 
-        payload: dict[str, Any] = {
-            "messages": final_messages,
-            "temperature": 0.1,
-            "max_tokens": effective_max_tokens,
-            "reasoning_effort": effective_effort,
-        }
-        if self.model:
-            payload["model"] = self.model
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            attempt_max_tokens = (
+                min(2048, effective_max_tokens + 512)
+                if (attempt > 0 and isinstance(last_exc, ValueError))
+                else effective_max_tokens
+            )
+            payload: dict[str, Any] = {
+                "messages": final_messages,
+                "temperature": 0.1,
+                "max_tokens": attempt_max_tokens,
+                "reasoning_effort": effective_effort,
+            }
+            if self.model:
+                payload["model"] = self.model
 
-        resp = self._session.post(
-            f"{self.base_url}/v1/chat/completions",
-            json=payload,
-            timeout=self.timeout_s,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise ValueError(f"Basalt returned empty choices: {data}")
-        message = choices[0].get("message") or {}
-        content = message.get("content", "")
-        if isinstance(content, list):
-            text_parts = [
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and part.get("type") == "text"
-            ]
-            content = "\n".join(text_parts)
-        return extract_json_object(str(content))
+            try:
+                resp = self._session.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=payload,
+                    timeout=self.timeout_s,
+                )
+                if resp.status_code >= 500 and attempt == 0:
+                    last_exc = requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+                    time.sleep(1.5)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    raise ValueError(f"Basalt returned empty choices: {data}")
+                message = choices[0].get("message") or {}
+                content = message.get("content", "")
+                if isinstance(content, list):
+                    text_parts = [
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    ]
+                    content = "\n".join(text_parts)
+                return extract_json_object(str(content))
+            except (requests.RequestException, ValueError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.0 if isinstance(exc, requests.RequestException) else 0.2)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
 
 class OpenCodeCLIBackend:

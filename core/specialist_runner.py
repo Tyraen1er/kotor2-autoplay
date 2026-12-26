@@ -213,22 +213,36 @@ def run_specialist_turn(
         else:
             compat_user_text = initial_prompt
 
-        response = _call_backend_compat(
-            backend,
-            system_prompt=system_prompt,
-            user_text=compat_user_text,
-            agent_name=nest_name,
-            image_path=valid_shot if turn_idx == 0 else None,
-            messages=messages,
-        )
+        try:
+            response = _call_backend_compat(
+                backend,
+                system_prompt=system_prompt,
+                user_text=compat_user_text,
+                agent_name=nest_name,
+                image_path=valid_shot if turn_idx == 0 else None,
+                messages=messages,
+            )
+        except Exception as exc:
+            final_payload = {
+                "thought": f"Erreur backend LLM ({type(exc).__name__})",
+                "diagnosis": f"Erreur d'appel modele specialiste {nest_name}: {exc}",
+                "recommendation": "Reessayer prudemment ou consulter un autre specialiste.",
+                "actions_for_player": [],
+            }
+            break
         messages.append({"role": "assistant", "content": json.dumps(response, ensure_ascii=False)})
 
         call_tool = response.get("call_tool")
         if call_tool and not force_final:
-            tool_name = str(call_tool)
-            args = response.get("args")
-            if not isinstance(args, dict):
-                args = {}
+            if isinstance(call_tool, dict):
+                tool_name = str(call_tool.get("name") or call_tool.get("tool") or "").strip()
+                raw_args = call_tool.get("args")
+                if not isinstance(raw_args, dict):
+                    raw_args = response.get("args")
+            else:
+                tool_name = str(call_tool).strip()
+                raw_args = response.get("args")
+            args = raw_args if isinstance(raw_args, dict) else {}
             entry = tools.get(tool_name)
             fn = entry.get("fn") if isinstance(entry, dict) else entry
             if fn is None or not callable(fn):

@@ -1707,6 +1707,13 @@ def navigate_to(
     waypoints: list[tuple[float, float]] = []
     try:
         gs_probe = read_game_state()
+        live_mod = str(gs_probe.get("module") or "").strip().lower()
+        if live_mod and live_mod != "dry_run" and (amap is None or amap.module.lower() != live_mod):
+            try:
+                amap = sector_map.extract_from_installation(live_mod, save_path="auto", map_out=map_path)
+            except Exception:
+                if amap is not None and amap.module.lower() != live_mod:
+                    amap = None
         ignore_existing = bool(
             stop_on_combat and gs_probe.get("combat") and not gs_probe.get("target_valid")
         )
@@ -1982,8 +1989,22 @@ def run_ui_macro(
         time.sleep(0.45)
         do_press("esc", hold=0.08, backend=backend, remote_url=remote_url)
         time.sleep(0.40)
-        heartbeat(backend=backend, remote_url=remote_url)
-        return {"ok": True, "macro": m, "slot": slot_key, "row": row, "heartbeat": True}
+        hb_auto_paused = False
+        try:
+            heartbeat(backend=backend, remote_url=remote_url)
+        except RuntimeError as exc:
+            if "auto-pause" in str(exc).lower():
+                hb_auto_paused = True
+            else:
+                raise
+        return {
+            "ok": True,
+            "macro": m,
+            "slot": slot_key,
+            "row": row,
+            "heartbeat": not hb_auto_paused,
+            "heartbeat_auto_paused": hb_auto_paused,
+        }
 
     if m == "calibrate_map":
         map_json = Path(a.get("map_json", str(sector_map.DEFAULT_MAP_JSON)))
@@ -2027,8 +2048,16 @@ def run_ui_macro(
         deadline = time.monotonic() + 15
         while control_issue(read_game_state()) and time.monotonic() < deadline:
             time.sleep(0.2)
-        state = heartbeat(backend=backend, remote_url=remote_url)["game_state"]
-        return {"ok": True, "macro": m, "game_state": state}
+        hb_auto_paused = False
+        try:
+            state = heartbeat(backend=backend, remote_url=remote_url)["game_state"]
+        except RuntimeError as exc:
+            if "auto-pause" in str(exc).lower():
+                hb_auto_paused = True
+                state = read_game_state()
+            else:
+                raise
+        return {"ok": True, "macro": m, "game_state": state, "heartbeat_auto_paused": hb_auto_paused}
 
     if m == "quit_clean":
         gs = read_game_state()

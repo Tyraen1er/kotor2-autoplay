@@ -753,7 +753,7 @@ TOOLS_REGISTRY: dict[str, dict[str, Any]] = {
         "args": {
             "combat_style": "str ('melee', 'ranged', 'force')",
             "incoming_damage": "str ('energy', 'physical', 'ion', 'sonic')",
-            "save_name": "str (defaut 'avant-combat')",
+            "save_name": "str (defaut 'latest')",
         },
     },
     "build_equip_macro_plan": {

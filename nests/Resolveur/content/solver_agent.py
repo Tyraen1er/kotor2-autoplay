@@ -273,7 +273,24 @@ def run_solver_turn(
     )
     user_prompt = "\n\n".join(prompt_parts)
 
-    decision_payload = _call_backend_json(backend, system_prompt, user_prompt, image_path=active_image_path)
+    try:
+        decision_payload = _call_backend_json(backend, system_prompt, user_prompt, image_path=active_image_path)
+    except Exception as exc:
+        fallback_dir = "Observer l'ecran et reprendre prudemment (erreur transitoire du backend Resolveur)."
+        if sondeur_knowledge:
+            fallback_dir = _truncate_directive(sondeur_knowledge, MAX_DIRECTIVE_LINES)
+        return HandoffReport(
+            session_id=session_id,
+            seq=next_seq,
+            from_nest="Resolveur",
+            to_nest="Joueur",
+            incident_id=incident_id,
+            status="RESUME",
+            directive=fallback_dir,
+            directive_ttl_steps=2,
+            summary_md=f"Repli apres erreur backend Resolveur : {exc}",
+            game_state=game_state,
+        )
     decision = str(decision_payload.get("decision") or "resume_player").strip().lower()
     thought = str(decision_payload.get("thought") or "").strip()
     forced_note = ""

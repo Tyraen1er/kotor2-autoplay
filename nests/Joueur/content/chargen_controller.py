@@ -290,6 +290,8 @@ class CharacterCreationController:
                     # Stagnation : la meme action repetee sans que l'ecran bouge -> on demande au Sondeur.
                     if not _screen_still(prev_img, img):
                         action_repeat_count = 0
+                        if prev_img is not None:
+                            sondeur_notes.clear()
                     elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
@@ -351,17 +353,18 @@ class CharacterCreationController:
                 main_menu_shortcut_tries += 1
                 self._log("main_menu_shortcut_exhausted", step=step_idx, attempts=MAX_MAIN_MENU_SHORTCUTS)
 
-            user_prompt = "\n\n".join(
-                [
-                    f"PAS CREATION : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
-                    f"BUILD CIBLE :\n{json.dumps(self.build, ensure_ascii=False, indent=2)}",
-                    f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
-                    "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
-                    f"ECRAN CONNU (effets de touches deja mesures sur cet ecran) :\n{known_text}" if known_text else "",
-                    *sondeur_notes,
-                    "Retourne uniquement le JSON strict attendu.",
-                ]
-            )
+            prompt_parts = [
+                f"PAS CREATION : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
+                f"BUILD CIBLE :\n{json.dumps(self.build, ensure_ascii=False, indent=2)}",
+                f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
+                "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
+            ]
+            if known_text:
+                prompt_parts.append(f"ECRAN CONNU (effets de touches deja mesures sur cet ecran) :\n{known_text}")
+            if sondeur_notes:
+                prompt_parts.append("RAPPORT DU SONDEUR (test empirique sur l'ecran courant) :\n" + sondeur_notes[-1])
+            prompt_parts.append("Retourne uniquement le JSON strict attendu.")
+            user_prompt = "\n\n".join(prompt_parts)
             t_call = time.monotonic()
             try:
                 decision = self._call_backend(user_prompt, image=img)
@@ -410,8 +413,8 @@ class CharacterCreationController:
                 if name == "probe":
                     # Demande explicite au centre de reflexion : tester une touche et en conclure l'effet.
                     _run_sondeur(
-                        str(args.get("goal") or "Comprendre l'ecran de creation affiche et comment agir dessus au clavier."),
-                        first_key=str(args.get("key") or ""),
+                        str(args.get("goal") or args.get("objective") or "Comprendre l'ecran de creation affiche et comment agir dessus au clavier."),
+                        first_key=str(args.get("key") or args.get("first_key") or ""),
                         step_idx=step_idx,
                     )
                     self._log("action_done", step=step_idx, action=name)
