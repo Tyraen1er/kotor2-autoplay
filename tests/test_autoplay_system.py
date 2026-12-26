@@ -2113,6 +2113,58 @@ class TestAutoplaySystem(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_audit_pass3_log_buffering_tool_enrichment_and_gameover(self) -> None:
+        """Verifie les corrections de la passe 3 (buffering logs entre actions, _enrich_tool_args complet, load_first_save Game Over)."""
+        from unittest import mock
+
+        import driver.kotor2_driver as drv
+        from core.handoff import HandoffReport
+        from core.specialist_runner import _enrich_tool_args
+
+        # 1. _enrich_tool_args injecte module_name, x, y, solo_mode et party_members depuis game_state
+        def sample_tool(
+            module_name: str,
+            x: float | None = None,
+            y: float | None = None,
+            solo_mode: bool = False,
+            party_members: list[dict[str, Any]] | None = None,
+            session_id: str = "",
+        ) -> dict[str, Any]:
+            return {}
+
+        rep = HandoffReport(
+            session_id="s_enr",
+            game_state={
+                "module": "102per",
+                "x": 14.5,
+                "y": -3.2,
+                "solo": True,
+                "party_members": [{"slot": 1, "name": "Atton", "hp": 30, "max_hp": 40}],
+            },
+        )
+        enriched = _enrich_tool_args(sample_tool, {}, rep, "s_enr")
+        self.assertEqual(enriched["module_name"], "102per")
+        self.assertEqual(enriched["x"], 14.5)
+        self.assertEqual(enriched["y"], -3.2)
+        self.assertIs(enriched["solo_mode"], True)
+        self.assertEqual(enriched["party_members"][0]["name"], "Atton")
+        self.assertEqual(enriched["session_id"], "s_enr")
+
+        # 2. load_first_save(from_game_over=True) valide Enter et renvoie ok=False proprement si encore hors-HUD
+        pressed: list[str] = []
+        dead_gs = {"fresh": True, "age_s": 0.1, "ingame": True, "leader_valid": True, "module": "101per", "paused": True, "pause_mask": 2, "hud_visible": False, "hp": 0}
+        with (
+            mock.patch.object(drv, "do_press", side_effect=lambda k, **kw: pressed.append(k)),
+            mock.patch.object(drv, "do_click"),
+            mock.patch.object(drv.time, "sleep"),
+            mock.patch.object(drv, "read_game_state", return_value=dead_gs),
+            mock.patch.object(drv.time, "monotonic", side_effect=[0.0, 20.0, 20.0]),
+        ):
+            res_go = drv.run_ui_macro("load_first_save", args={"from_game_over": True, "wait_load_s": 0.0})
+        self.assertIn("enter", pressed)
+        self.assertFalse(res_go["ok"])
+        self.assertIn("HUD_HIDDEN", res_go["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

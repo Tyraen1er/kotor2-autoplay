@@ -15,4 +15,3 @@ Specialiste Mistral a contexte isole dedie aux enigmes logiques, terminaux infor
 - Retourner des reponses JSON structurees et des instructions claires pour le joueur.
 
 ## One-off tasks
-- Valider `inspect_module_dialogs("103per")` et `solve_math_or_logic` avec `python -B`.

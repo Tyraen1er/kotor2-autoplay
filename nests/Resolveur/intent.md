@@ -19,5 +19,3 @@ Superviseur Mistral reveille a chaque arret du Joueur pour diagnostiquer le bloc
 - Utiliser une capture HD 1024x768 sans reduction a 512px lors du diagnostic
 
 ## One-off tasks
-
-- Valider les cas dry-run consult_nest, resume_player et fallback max_consultations

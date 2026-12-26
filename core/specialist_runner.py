@@ -109,16 +109,28 @@ def _call_backend_compat(
 
 
 def _enrich_tool_args(fn: Callable[..., Any], args: dict[str, Any], input_report: HandoffReport, session_id: str) -> dict[str, Any]:
-    """Auto-inject live module_hint / session_id into specialist tools when supported and omitted."""
+    """Auto-inject live module_hint/module_name, x/y, solo_mode, party_members, session_id when supported and omitted."""
     enriched = dict(args)
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return enriched
 
-    live_mod = str((input_report.game_state or {}).get("module") or "").strip()
-    if "module_hint" in params and not enriched.get("module_hint") and live_mod and live_mod != "dry_run":
-        enriched["module_hint"] = live_mod
+    gs = input_report.game_state or {}
+    live_mod = str(gs.get("module") or "").strip()
+    if live_mod and live_mod != "dry_run":
+        if "module_hint" in params and not enriched.get("module_hint"):
+            enriched["module_hint"] = live_mod
+        if "module_name" in params and not enriched.get("module_name"):
+            enriched["module_name"] = live_mod
+    if "x" in params and enriched.get("x") is None and gs.get("x") is not None:
+        enriched["x"] = gs["x"]
+    if "y" in params and enriched.get("y") is None and gs.get("y") is not None:
+        enriched["y"] = gs["y"]
+    if "solo_mode" in params and "solo_mode" not in enriched and gs.get("solo") is not None:
+        enriched["solo_mode"] = bool(gs["solo"])
+    if "party_members" in params and not enriched.get("party_members") and gs.get("party_members"):
+        enriched["party_members"] = list(gs["party_members"])
     if "session_id" in params and not enriched.get("session_id") and session_id:
         enriched["session_id"] = session_id
     return enriched

@@ -19,5 +19,3 @@ Specialiste Mistral a contexte isole dedie aux regles d20 Odyssey et D20 Overhau
 - Tenir compte des particularites Odyssey (plafond `+10` CA dons/effets, heartbeat `6,8 s`, double-comptage `GetTotalDamageDealt()`).
 
 ## One-off tasks
-
-- Valider `detect_active_ruleset`, `query_game_2da("feat", search="ataru")`, `analyze_combat_and_feedback_logs`, `simulate_d20_exchange` et `plan_levelup_choices` avec `python -B`.

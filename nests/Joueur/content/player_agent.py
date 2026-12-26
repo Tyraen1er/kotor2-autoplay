@@ -434,9 +434,16 @@ def run_player_turn(
         import kotor2_driver as driver_mod  # type: ignore[no-redef]
 
         remote_url = driver_mod.resolve_remote_url("auto")
+        if next_seq == 1:
+            try:
+                driver_mod.mark_all_logs()
+            except Exception:
+                pass
 
     action_history: list[dict[str, Any]] = []
     action_labels: list[str] = []
+    pending_combat_chunks: list[str] = []
+    pending_feedback_chunks: list[str] = []
     error_count = 0
     unknown_screen_escalations = 0
     expected_module: str | None = None
@@ -480,8 +487,16 @@ def run_player_turn(
         elif use_live_driver:
             last_gs = driver_mod.read_game_state()
             diffs = driver_mod.diff_all_logs(advance=True)
-            combat_diff = diffs.get("combat_log", "")
-            feedback_diff = diffs.get("feedback_log", "")
+            c_live = str(diffs.get("combat_log", "") or "").strip()
+            f_live = str(diffs.get("feedback_log", "") or "").strip()
+            if c_live:
+                pending_combat_chunks.append(c_live)
+            if f_live:
+                pending_feedback_chunks.append(f_live)
+            combat_diff = "\n".join(pending_combat_chunks)
+            feedback_diff = "\n".join(pending_feedback_chunks)
+            pending_combat_chunks.clear()
+            pending_feedback_chunks.clear()
             try:
                 img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
                 if prev_img is not None:
@@ -722,15 +737,19 @@ def run_player_turn(
                 auto_saver.mark_save_loaded("party_wiped_reload")
                 if driver_adapter is not None and hasattr(driver_adapter, "execute"):
                     try:
-                        driver_adapter.execute("macro", {"name": "load_first_save", "from_ingame": True})
-                        reloaded_after_wipe = True
+                        ad_res = driver_adapter.execute("macro", {"name": "load_first_save", "from_ingame": True, "from_game_over": True})
+                        reloaded_after_wipe = not (isinstance(ad_res, dict) and ad_res.get("ok") is False)
                     except Exception:
                         pass
                 elif use_live_driver:
                     try:
-                        driver_mod.run_ui_macro("load_first_save", args={"from_ingame": True}, remote_url=remote_url)
+                        reload_res = driver_mod.run_ui_macro(
+                            "load_first_save",
+                            args={"from_ingame": True, "from_game_over": True},
+                            remote_url=remote_url,
+                        )
                         last_gs = driver_mod.read_game_state()
-                        reloaded_after_wipe = True
+                        reloaded_after_wipe = bool(isinstance(reload_res, dict) and reload_res.get("ok"))
                     except Exception:
                         pass
 
@@ -968,6 +987,13 @@ def run_player_turn(
                 try:
                     exec_res = _execute_live_action(driver_mod, act_name, act_args, remote_url)
                     error_count = 0
+                    if isinstance(exec_res, dict):
+                        c_act = str(exec_res.get("combat_log_diff") or "").strip()
+                        f_act = str(exec_res.get("feedback_log_diff") or "").strip()
+                        if c_act:
+                            pending_combat_chunks.append(c_act)
+                        if f_act:
+                            pending_feedback_chunks.append(f_act)
                     log_player_event(
                         session_id,
                         {"hop": next_seq, "type": "action_done", "step": step_idx, "action": act_name, "action_s": round(time.monotonic() - t_act, 2)},

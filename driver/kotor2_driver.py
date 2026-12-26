@@ -2025,7 +2025,18 @@ def run_ui_macro(
 
     if m == "load_first_save":
         from_ingame = bool(a.get("from_ingame", False))
-        if from_ingame:
+        from_game_over = bool(a.get("from_game_over", False))
+        if from_game_over:
+            # Pop-up modale de Game Over (centree) : `enter` valide "Charger la derniere sauvegarde" par defaut.
+            do_press("enter", hold=0.08, backend=backend, remote_url=remote_url)
+            time.sleep(0.8)
+            # Si le jeu n'est pas passe en chargement, tenter le chemin liste de sauvegardes
+            gs_chk = read_game_state()
+            if gs_chk.get("fresh") and gs_chk.get("ingame") is True and gs_chk.get("hp", 1) <= 0:
+                menu_click(300, 195)
+                time.sleep(0.35)
+                menu_click(340, 678)
+        elif from_ingame:
             do_press("esc", hold=0.08, backend=backend, remote_url=remote_url)
             time.sleep(0.55)
             menu_click(280, 235)
@@ -2048,6 +2059,15 @@ def run_ui_macro(
         deadline = time.monotonic() + 15
         while control_issue(read_game_state()) and time.monotonic() < deadline:
             time.sleep(0.2)
+        final_gs = read_game_state()
+        final_issue = control_issue(final_gs)
+        if final_issue is not None:
+            return {
+                "ok": False,
+                "macro": m,
+                "error": f"Rechargement non confirme ({final_issue})",
+                "game_state": final_gs,
+            }
         hb_auto_paused = False
         try:
             state = heartbeat(backend=backend, remote_url=remote_url)["game_state"]

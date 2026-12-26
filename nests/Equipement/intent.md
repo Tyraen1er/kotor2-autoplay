@@ -14,4 +14,3 @@ Specialiste Mistral a contexte isole dedie a l'analyse d'inventaire, au scoring 
 - Prevenir le joueur/driver d'attendre jusqu'a `6,8 s` (heartbeat Odyssey) apres un changement d'equipement.
 
 ## One-off tasks
-- Valider `inspect_save_equipment_and_inventory("avant-combat")` et `recommend_loadout(save_name="avant-combat")` avec `python -B`.
