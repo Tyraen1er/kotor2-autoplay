@@ -1396,6 +1396,72 @@ class TestAutoplaySystem(unittest.TestCase):
             self.assertEqual(adapter.probe_driver.probed, [])
             self.assertIn("touche down -> selectionne la ligne du dessous", adapter.ui_knowledge.format_for_prompt(adapter.ui_knowledge.match(base)[0]))
             self.assertEqual(adapter.executed, ["click"] * 5)
+
+            # 6. Sondeur : first_key s'execute immediatement (0 appel Vision gaspille) + re-sync sur changement d'ecran
+            screen2 = Image.new("RGB", (1024, 768), (220, 220, 220))
+
+            class SwitchingProbeDriver:
+                def __init__(self) -> None:
+                    self.current = base
+                    self.probed: list[str] = []
+
+                def capture(self) -> Image.Image:
+                    return self.current
+
+                def probe(self, key: str) -> dict[str, Any]:
+                    self.probed.append(key)
+                    prev = self.current
+                    self.current = screen2
+                    ch = drv.screen_change(prev, screen2)
+                    return {"ok": True, "key": key, "change": ch, "after_image": screen2, "comparison_image": drv.build_probe_comparison(prev, screen2, key, ch)}
+
+            sw_drv = SwitchingProbeDriver()
+            sw_backend = RecBackend([{"thought": "Ecran suivant atteint", "learned": [{"key": "down", "effect": "navigue ecran 2"}], "next_key": None, "done": True}])
+            sw_know = UIKnowledge(path=tmp / "ui_knowledge_switch.json")
+            sw_res = sondeur.explore_screen(
+                sw_backend,
+                objective="tester enter",
+                probe_driver=sw_drv,
+                knowledge=sw_know,
+                max_probes=4,
+                first_key="enter",
+            )
+            self.assertEqual(sw_drv.probed, ["enter"])
+            self.assertEqual(len(sw_backend.prompts), 1, "first_key devait eviter un 1er appel Vision avant la sonde")
+            self.assertIn("changement d'ecran detecte", "\n".join(sw_res["history"]))
+            # La conclusion 'down' doit etre rangee sous screen2, et 'enter' sous base !
+            e_base = sw_know.match(base)[0]
+            e_sc2 = sw_know.match(screen2)[0]
+            self.assertIsNotNone(e_base)
+            self.assertIsNotNone(e_sc2)
+            self.assertNotEqual(e_base["id"], e_sc2["id"])
+            self.assertIn("fait basculer", UIKnowledge.format_for_prompt(e_base))
+            self.assertIn("navigue ecran 2", UIKnowledge.format_for_prompt(e_sc2))
+
+            # 7. motif_repetition filtre par module (pas de faux BLOCKED entre modules distincts)
+            solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
+            from core.handoff import write_report
+
+            sid_mod = f"test_mod_motif_{os.getpid()}"
+            sdir_mod = SESSIONS_DIR / sid_mod
+            shutil.rmtree(sdir_mod, ignore_errors=True)
+            try:
+                for idx_m, mod_name in enumerate(("101per", "102per", "103per"), start=1):
+                    write_report(
+                        HandoffReport(
+                            session_id=sid_mod,
+                            seq=idx_m,
+                            from_nest="Joueur",
+                            to_nest="Resolveur",
+                            incident_id=f"{sid_mod}-inc-{idx_m:04d}",
+                            status="ESCALATE",
+                            reason="Porte verrouillée détectée dans feedback_log.txt.",
+                            game_state={"module": mod_name},
+                        )
+                    )
+                self.assertEqual(solver_mod.motif_repetition(sid_mod, "Porte verrouillée détectée.", module="103per")[0], 1)
+            finally:
+                shutil.rmtree(sdir_mod, ignore_errors=True)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
             self.assertEqual(UI_KNOWLEDGE_PATH.exists(), knowledge_before)
@@ -1490,6 +1556,223 @@ class TestAutoplaySystem(unittest.TestCase):
             self.assertEqual(types, ["decision", "stop"])
         finally:
             drv_srv.clear_emergency_stop()
+            STOP_REQUEST_PATH.unlink(missing_ok=True)
+
+    def test_closed_loop_learning_and_autonomy(self) -> None:
+        """Boucles de retour TacticsMemory/UIKnowledge, Sondeur persistant, combat par ennemi, LevelUp & Dialogue anti-boucle."""
+        import shutil
+        from PIL import Image, ImageDraw
+
+        from core.handoff import HandoffReport, write_report
+        from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH
+        from core.specialist_runner import load_nest_module
+        from core.tactics_memory import TacticsMemory
+        from core.ui_knowledge import UIKnowledge
+
+        tmp = Path(tempfile.mkdtemp(prefix="k2_learn_"))
+        sid = f"test_learn_{os.getpid()}"
+        sdir = SESSIONS_DIR / sid
+        shutil.rmtree(sdir, ignore_errors=True)
+        try:
+            # 1. TacticsMemory : pending -> failed -> verified + combat_lessons par target_name
+            tmem = TacticsMemory(path=tmp / "tactics_memory.json")
+            tmem.record_resolution(
+                module="101per",
+                reason="Porte verrouillee en infirmerie",
+                directive="Utiliser la console murale de securite.",
+                specialists=["Enigmes"],
+                incident_id="inc-01",
+            )
+            hits_pending = tmem.query_similar(module="101per", reason="Porte verrouillee")
+            self.assertEqual(len(hits_pending), 1)
+            self.assertEqual(hits_pending[0]["outcome"], "pending")
+            self.assertIn("[EN TEST", TacticsMemory.format_for_prompt(hits_pending))
+
+            self.assertTrue(tmem.mark_outcome("inc-01", succeeded=False, note="Bloque apres directive"))
+            hits_failed = tmem.query_similar(module="101per", reason="Porte verrouillee")
+            self.assertEqual(hits_failed[0]["outcome"], "failed")
+            self.assertIn("À ÉVITER — A ÉCHOUÉ", TacticsMemory.format_for_prompt(hits_failed))
+
+            self.assertTrue(tmem.mark_outcome("inc-01", succeeded=True, note="Passage debloque"))
+            hits_ok = tmem.query_similar(module="101per", reason="Porte verrouillee")
+            self.assertEqual(hits_ok[0]["outcome"], "verified")
+            self.assertIn("[VALIDÉE", TacticsMemory.format_for_prompt(hits_ok))
+
+            # 2. Combat par ennemi : apprentissage RD/RES puis contre immediat des le round 1
+            combat_mod = load_nest_module("Joueur", "content/combat_tactics.py")
+            ctrl_learn = combat_mod.TacticalCombatController(tactics_memory=tmem)
+            gs_droid = {
+                "combat": True,
+                "hp_cur": 50,
+                "hp_max": 50,
+                "fp_cur": 30,
+                "fp_max": 30,
+                "target_name": "Droïde minier Mk II",
+            }
+            dr_logs = "\n".join(
+                [
+                    "[RD/RÉS] Droïde minier Mk II absorbe 10 dégâts.",
+                    "[RD/RÉS] Droïde minier Mk II absorbe 8 dégâts.",
+                ]
+            )
+            tac1 = ctrl_learn.choose_next_tactic(gs_droid, dr_logs)
+            self.assertEqual(tac1["kind"], "counter_dr")
+            lesson = tmem.get_combat_lesson("Droïde minier Mk II")
+            self.assertIsNotNone(lesson)
+            self.assertTrue(lesson["dr_observed"])
+
+            # Nouvelle instance (nouveau combat) : zero ligne [RD/RÉS] encore vue, mais contre des le round 1 !
+            ctrl_next = combat_mod.TacticalCombatController(tactics_memory=tmem)
+            tac2 = ctrl_next.choose_next_tactic(gs_droid, "")
+            self.assertEqual(tac2["kind"], "learned_counter_dr")
+
+            # 3. UIKnowledge : invalidation (record_failure -> stale) puis restauration via learn()
+            uk = UIKnowledge(path=tmp / "ui_knowledge.json")
+            img_ui = Image.new("RGB", (1024, 768), (20, 40, 80))
+            ImageDraw.Draw(img_ui).rectangle((100, 100, 400, 300), fill=(180, 180, 200))
+            entry, _ = uk.ensure_screen(img_ui, "ecran competences")
+            uk.learn(entry["id"], key="right", effect="ajoute 1 point")
+            entry_after, _ = uk.match(img_ui)
+            self.assertTrue(UIKnowledge.is_trusted(entry_after))
+            self.assertIn("touche right", UIKnowledge.format_for_prompt(entry_after))
+
+            uk.record_failure(entry["id"], reason="stagnation_1")
+            uk.record_failure(entry["id"], reason="stagnation_2")
+            reloaded, _ = uk.match(img_ui)
+            self.assertFalse(UIKnowledge.is_trusted(reloaded))
+            self.assertEqual(UIKnowledge.format_for_prompt(reloaded), "")
+
+            uk.learn(entry["id"], key="down", effect="ligne suivante")
+            reloaded2, _ = uk.match(img_ui)
+            self.assertTrue(UIKnowledge.is_trusted(reloaded2))
+            self.assertIn("touche down", UIKnowledge.format_for_prompt(reloaded2))
+
+            # 4. Sondeur persistant dans player_agent : apres 2 tours Sondeur dans la session -> Resolveur
+            player_mod = load_nest_module("Joueur", "content/player_agent.py")
+            for idx_s in (1, 2):
+                write_report(
+                    HandoffReport(
+                        session_id=sid,
+                        seq=idx_s,
+                        from_nest="Sondeur",
+                        to_nest="Joueur",
+                        incident_id=f"{sid}-inc-{idx_s:04d}",
+                        status="RESUME",
+                        reason="sondeur deja appele",
+                    )
+                )
+            self.assertEqual(player_mod._count_session_sondeur_turns(sid), 2)
+
+            class UnknownScreenAdapter:
+                def observe(self) -> dict[str, Any]:
+                    return {
+                        "game_state": {"fresh": False, "ingame": False, "leader_valid": False, "module": ""},
+                        "ui_mode": "UNKNOWN_SCREEN",
+                    }
+
+            class UnusedBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    raise AssertionError("Le backend ne devrait pas etre appele avant escalade UNKNOWN_SCREEN")
+
+            rep_cap = player_mod.run_player_turn(
+                backend=UnusedBackend(),
+                input_report=None,
+                session_id=sid,
+                next_seq=3,
+                max_steps=2,
+                driver_adapter=UnknownScreenAdapter(),
+            )
+            self.assertEqual(rep_cap.status, "ESCALATE")
+            self.assertEqual(rep_cap.to_nest, "Resolveur")
+
+            # 5. LevelUpController : injection UIKnowledge + repeat sur press + arret propre STOP_REQUEST_PATH
+            lvl_mod = load_nest_module("Joueur", "content/levelup_controller.py")
+            lvl_prompts: list[str] = []
+            lvl_executed: list[tuple[str, dict[str, Any]]] = []
+
+            class LvlBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    lvl_prompts.append(str(kwargs.get("user_text") or ""))
+                    if len(lvl_prompts) == 1:
+                        return {"actions": [{"action": "press", "args": {"key": "down", "repeat": 3}}]}
+                    return {"actions": [{"action": "done", "args": {"summary": "Niveau 2 valide"}}]}
+
+            class LvlAdapter:
+                def __init__(self) -> None:
+                    self.ui_knowledge = uk
+
+                def observe(self) -> dict[str, Any]:
+                    return {"game_state": {"ingame": True, "leader_valid": True}, "ui_mode": "MODAL_GUI", "image": img_ui}
+
+                def execute(self, action: str, args: dict[str, Any]) -> None:
+                    lvl_executed.append((action, dict(args)))
+
+            lvl_res = lvl_mod.LevelUpController(
+                backend=LvlBackend(),
+                archetype="sentinel_balanced",
+                current_level=2,
+                max_steps=4,
+                driver_adapter=LvlAdapter(),
+            ).run()
+            self.assertTrue(lvl_res["ok"])
+            self.assertEqual(lvl_res["status"], "DONE")
+            self.assertIn("ECRAN CONNU", lvl_prompts[0])
+            self.assertEqual(lvl_executed[0], ("press", {"key": "down", "repeat": 3}))
+
+            STOP_REQUEST_PATH.write_text("hotkey:F12\n", encoding="utf-8")
+            try:
+                lvl_stopped = lvl_mod.LevelUpController(
+                    backend=LvlBackend(),
+                    archetype="sentinel_balanced",
+                    current_level=2,
+                    max_steps=4,
+                    driver_adapter=LvlAdapter(),
+                ).run()
+                self.assertEqual(lvl_stopped["status"], "STOPPED_BY_USER")
+            finally:
+                STOP_REQUEST_PATH.unlink(missing_ok=True)
+
+            # 6. DialogueController : annotation [déjà essayé] quand le meme dlg_text revient
+            dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
+            dlg_prompts: list[str] = []
+
+            class LoopDlgBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    dlg_prompts.append(str(kwargs.get("user_text") or ""))
+                    if len(dlg_prompts) == 1:
+                        return {"thought": "Essai 1", "action": "reply", "choice": 1}
+                    return {"thought": "Essai 2", "action": "done"}
+
+            class LoopDlgAdapter:
+                def observe(self) -> dict[str, Any]:
+                    return {
+                        "game_state": {
+                            "fresh": True,
+                            "dlg_active": True,
+                            "dlg_speaker": "Kreia",
+                            "dlg_text": "Que voulez-vous savoir ?",
+                            "dlg_reply_count": 2,
+                            "dlg_replies": ["Parlez-moi de Peragus.", "Partons."],
+                        },
+                        "ui_mode": "DIALOGUE_OR_CUTSCENE",
+                    }
+
+                def execute(self, action: str, args: dict[str, Any]) -> None:
+                    del action, args
+
+            dlg_res = dlg_mod.DialogueController(
+                backend=LoopDlgBackend(),
+                max_turns=4,
+                driver_adapter=LoopDlgAdapter(),
+            ).run()
+            self.assertEqual(dlg_res["status"], "DONE")
+            self.assertEqual(len(dlg_prompts), 2)
+            self.assertNotIn("[déjà essayé]", dlg_prompts[0])
+            self.assertIn("1. Parlez-moi de Peragus. [déjà essayé]", dlg_prompts[1])
+            self.assertNotIn("2. Partons. [déjà essayé]", dlg_prompts[1])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(sdir, ignore_errors=True)
             STOP_REQUEST_PATH.unlink(missing_ok=True)
 
 

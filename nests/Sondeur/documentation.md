@@ -17,9 +17,10 @@ Touches autorisées : flèches, `enter`, `tab`, `1`..`9`. Jamais `esc`.
 
 ## 3. Mémoire d'interface (`core/ui_knowledge.py`)
 
-- Une entrée par état d'écran : signature grise 32×24 de la capture, étiquette, liste `touche -> effet` avec nombre de confirmations, notes, `probes`.
+- Une entrée par état d'écran : signature grise 32×24 de la capture, étiquette, liste `touche -> effet` avec nombre de confirmations, notes, `probes`, compteur `failures` et drapeau `stale`.
 - Deux captures sont le même écran si distance moyenne < 7 (calibré sur l'écran de création : même écran 3,6, un bouton qui change 2,0, grand panneau ouvert 15,1).
-- Fichier : `logs/runtime/ui_knowledge.json`. Le Sondeur écrit ; le Joueur et la création lisent (bloc `ECRAN CONNU` du prompt).
+- Invalidation automatique : après 2 échecs de stagnation sur un écran connu (`record_failure`), l'entrée passe en `stale=True` (`is_trusted == False`, `format_for_prompt == ""`) pour forcer une ré-exploration `Sondeur` plutôt que de répéter une fausse conclusion ; toute nouvelle conclusion via `learn(...)` remet `failures=0` et `stale=False`.
+- Fichier : `logs/runtime/ui_knowledge.json`. Le Sondeur écrit ; le Joueur, la création (`chargen_controller.py`) et la montée de niveau (`levelup_controller.py`) lisent (bloc `ECRAN CONNU` du prompt).
 
 ## 4. Appels
 
@@ -29,6 +30,6 @@ Touches autorisées : flèches, `enter`, `tab`, `1`..`9`. Jamais `esc`.
 
 ## 5. Pièges connus
 
-- Le Sondeur rattache toutes ses conclusions à l'écran capturé au début : si une touche ouvre un sous-écran, les conclusions suivantes décrivent ce sous-écran mais sont rangées sous l'écran d'origine. À durcir si cela gêne.
-- Une conclusion fausse du modèle est injectée telle quelle aux agents ; aucune validation croisée n'existe encore (voir `choices.md`).
+- Lorsque `first_key` est fourni par l'appelant (`probe`), la sonde est exécutée immédiatement avant le premier appel Mistral (économie d'un prefill Vision), et un basculement d'écran détecté par signature (`signature_distance > MATCH_THRESHOLD`) re-synchronise automatiquement `entry` vers le nouvel écran (`screen_changed`) pour éviter de mélanger les conclusions entre deux écrans.
+- Une conclusion fausse du modèle est désormais invalidée automatiquement après 2 stagnations (`UIKnowledge.record_failure` → `stale=True`), ce qui déclenche une nouvelle sonde plutôt qu'une boucle infinie.
 - Non testé sur un vrai écran à ce jour : mesure, tolérance de reconnaissance et qualité des conclusions restent à valider en live.

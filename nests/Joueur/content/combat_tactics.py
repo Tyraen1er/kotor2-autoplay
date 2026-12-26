@@ -17,6 +17,9 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
         sys.path.insert(0, _p)
 
 
+from core.tactics_memory import TacticsMemory  # noqa: E402
+
+
 def is_party_wiped(gs: dict[str, Any] | None) -> bool:
     """Retourne True si le leader est a 0 PV et qu'aucun compagnon actif n'a de PV > 0."""
     if not gs:
@@ -49,6 +52,7 @@ class TacticalCombatController:
         power_key: str = "2",
         grenade_key: str = "3",
         party_cycle: bool = False,
+        tactics_memory: TacticsMemory | None = None,
     ) -> None:
         self.heal_hp_ratio = float(heal_hp_ratio)
         self.companion_heal_ratio = float(companion_heal_ratio)
@@ -58,6 +62,7 @@ class TacticalCombatController:
         self.power_key = str(power_key)
         self.grenade_key = str(grenade_key)
         self.party_cycle = bool(party_cycle)
+        self.tactics_memory = tactics_memory or TacticsMemory()
         self._shield_active = False
         self._last_tab_for_heal = False
 
@@ -121,12 +126,37 @@ class TacticalCombatController:
 
         log_upper = (combat_log_diff or "").upper()
         dr_hits = log_upper.count("[RD/RÉS]") + log_upper.count("[RD/RES]")
+        target_name = str(gs.get("target_name") or "").strip()
         if dr_hits >= 2:
+            if target_name:
+                try:
+                    self.tactics_memory.record_combat_lesson(
+                        target_name,
+                        counter_dr=True,
+                        effective_key=self.power_key,
+                        notes=f"RD/RES observee ({dr_hits}x) -> utiliser touche {self.power_key}",
+                    )
+                except Exception:
+                    pass
             return {
                 "kind": "counter_dr",
                 "key": self.power_key,
                 "reason": f"Reduction de degats detectee ({dr_hits} occurrences)",
             }
+
+        # Adaptation apprise : si ce type d'ennemi a deja montre des [RD/RES], contrer des le 1er round !
+        if target_name:
+            try:
+                lesson = self.tactics_memory.get_combat_lesson(target_name)
+            except Exception:
+                lesson = None
+            if lesson and lesson.get("dr_observed"):
+                eff_key = str(lesson.get("effective_key") or self.power_key)
+                return {
+                    "kind": "learned_counter_dr",
+                    "key": eff_key,
+                    "reason": f"Lecon combat memorisee contre {target_name} (RD/RES) -> touche {eff_key}",
+                }
 
         if int(idle_rounds) >= 1 and self.party_cycle and gs.get("solo") is False:
             return {

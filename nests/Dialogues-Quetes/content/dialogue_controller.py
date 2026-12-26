@@ -45,7 +45,12 @@ Regles :
 3. Si une animation ou transition est en cours, utilise action="wait" (pause 1.0s).
 4. N'utilise action="done" que si le dialogue est clairement termine.
 5. Reste coherent, concis et privilégie les choix qui debloquent les quetes actives.
+6. Si un choix est marque [déjà essayé], evite de le reprendre sauf s'il est indispensable pour quitter le menu.
 """
+
+
+def _normalize_dialogue_text(text: Any) -> str:
+    return " ".join(str(text or "").strip().lower().split())[:240]
 
 
 def _load_active_quests_safe(save_name: str, module_hint: str = "") -> list[dict[str, Any]]:
@@ -297,6 +302,7 @@ class DialogueController:
         last_ui_mode = "DIALOGUE_OR_CUTSCENE"
         fast_advance_streak = 0
         last_fast_text = ""
+        tried_by_prompt: dict[str, set[str]] = {}
 
         for turn in range(1, self.max_turns + 1):
             if STOP_REQUEST_PATH.is_file():
@@ -378,14 +384,28 @@ class DialogueController:
                 else "(debut du dialogue)"
             )
             v3_lines: list[str] = []
+            prompt_key = ""
+            replies_list: list[Any] = []
             if gs.get("dlg_active"):
                 spk = gs.get("dlg_speaker") or "PNJ/Terminal"
-                v3_lines.append(f"REPLIQUE MOTEUR ({spk}) : {gs.get('dlg_text') or '(attente / suite)'}")
-                replies = gs.get("dlg_replies") or []
-                if replies:
+                dlg_text = gs.get("dlg_text") or ""
+                prompt_key = _normalize_dialogue_text(f"{spk}::{dlg_text}")
+                v3_lines.append(f"REPLIQUE MOTEUR ({spk}) : {dlg_text or '(attente / suite)'}")
+                replies_list = list(gs.get("dlg_replies") or [])
+                if replies_list:
+                    tried_set = tried_by_prompt.get(prompt_key, set()) if prompt_key else set()
+                    any_tried = False
                     v3_lines.append("CHOIX DISPONIBLES (touches 1..9) :")
-                    for idx_r, r_txt in enumerate(replies, start=1):
-                        v3_lines.append(f"  {idx_r}. {r_txt}")
+                    for idx_r, r_txt in enumerate(replies_list, start=1):
+                        norm_r = _normalize_dialogue_text(r_txt)
+                        already = bool(norm_r and norm_r in tried_set)
+                        if already:
+                            any_tried = True
+                            v3_lines.append(f"  {idx_r}. {r_txt} [déjà essayé]")
+                        else:
+                            v3_lines.append(f"  {idx_r}. {r_txt}")
+                    if any_tried:
+                        v3_lines.append("  (Privilégie les choix non encore essayés pour éviter une boucle.)")
                 else:
                     v3_lines.append("CHOIX DISPONIBLES : aucun choix numerote (utiliser action='advance').")
 
@@ -431,6 +451,10 @@ class DialogueController:
                     "thought": thought,
                 }
             )
+            if action == "reply" and choice is not None and prompt_key and 1 <= choice <= len(replies_list):
+                chosen_norm = _normalize_dialogue_text(replies_list[choice - 1])
+                if chosen_norm:
+                    tried_by_prompt.setdefault(prompt_key, set()).add(chosen_norm)
 
             if action == "done":
                 return {

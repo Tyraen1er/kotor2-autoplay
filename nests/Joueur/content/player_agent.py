@@ -22,9 +22,10 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
 from auto_save import AutoSaveManager  # noqa: E402
 from combat_tactics import TacticalCombatController  # noqa: E402
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
-from core.handoff import HandoffReport  # noqa: E402
+from core.handoff import HandoffReport, list_incident_reports  # noqa: E402
 from core.paths import RUNTIME_DIR, SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
 from core.specialist_runner import load_nest_module  # noqa: E402
+from core.tactics_memory import TacticsMemory  # noqa: E402
 from core.ui_knowledge import UIKnowledge  # noqa: E402
 from exploration_tracker import ExplorationTracker  # noqa: E402
 from levelup_controller import LevelUpController  # noqa: E402
@@ -39,6 +40,16 @@ PLAYER_JOURNAL_NAME = "player_actions.jsonl"
 MAX_SONDEUR_ESCALATIONS_PER_TURN = 2
 _SECTOR_MAP_CACHE: dict[str, tuple[int, Any]] = {}
 _UI_KNOWLEDGE = UIKnowledge()
+
+
+def _count_session_sondeur_turns(session_id: str) -> int:
+    """Compte les escalades deja traitees par le Sondeur dans la session (persistant entre tours/processus)."""
+    if not session_id:
+        return 0
+    try:
+        return len(list_incident_reports(session_id, "", from_nests={"Sondeur"}))
+    except Exception:
+        return 0
 
 
 def _ui_knowledge_brief(img: Any) -> str:
@@ -385,6 +396,27 @@ def run_player_turn(
     """Exécute un tour du Joueur jusqu'à DONE, ESCALATE (StuckDetector ou Mistral), ou max_steps."""
     system_prompt = _load_system_prompt()
     directive, directive_ttl_remaining = _extract_directive_and_ttl(input_report)
+    incoming_from = (
+        input_report.get("from_nest") if isinstance(input_report, dict) else getattr(input_report, "from_nest", "")
+    ) if input_report is not None else ""
+    incoming_inc_id = (
+        str((input_report.get("incident_id") if isinstance(input_report, dict) else getattr(input_report, "incident_id", "")) or "")
+        if input_report is not None
+        else ""
+    )
+    tactics_mem = TacticsMemory()
+    outcome_reported = False
+
+    def _report_directive_outcome(succeeded: bool, note: str = "") -> None:
+        nonlocal outcome_reported
+        if outcome_reported or not incoming_inc_id or incoming_from != "Resolveur":
+            return
+        outcome_reported = True
+        try:
+            tactics_mem.mark_outcome(incoming_inc_id, succeeded=succeeded, note=note)
+        except Exception:
+            pass
+
     grace_steps_remaining = min(2, directive_ttl_remaining) if directive else 0
     detector = StuckDetector()
     auto_saver = AutoSaveManager(session_id=session_id, create_named_save=not dry_run)
@@ -599,12 +631,24 @@ def run_player_turn(
         )
         if stuck is not None:
             inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
-            # Ecran inconnu : le Sondeur l'elucide, au plus deux fois par tour ; ensuite le Resolveur tranche.
+            # Feedback negatif : si une directive Resolveur etait active, on la declasse ; si stagnation sur ecran "connu", on l'invalide.
+            if directive or stuck["trigger"] == "PARTY_WIPED":
+                _report_directive_outcome(False, note=stuck["reason"])
+            if stuck["trigger"] == "VISUAL_STAGNATION" and img is not None:
+                try:
+                    matched_entry, _d = _UI_KNOWLEDGE.match(img)
+                    if matched_entry is not None:
+                        _UI_KNOWLEDGE.record_failure(matched_entry["id"], reason=stuck["reason"])
+                except Exception:
+                    pass
+
+            # Ecran inconnu : le Sondeur l'elucide, au plus MAX_SONDEUR_ESCALATIONS_PER_TURN fois dans la session ; ensuite le Resolveur tranche.
             to_nest = "Resolveur"
             question = ""
             if stuck["trigger"] == "UNKNOWN_SCREEN":
-                unknown_screen_escalations += 1
-                if unknown_screen_escalations <= MAX_SONDEUR_ESCALATIONS_PER_TURN:
+                sondeur_count = max(unknown_screen_escalations, _count_session_sondeur_turns(session_id))
+                unknown_screen_escalations = sondeur_count + 1
+                if sondeur_count < MAX_SONDEUR_ESCALATIONS_PER_TURN:
                     to_nest = "Sondeur"
                     question = stuck["reason"]
             log_player_event(
@@ -800,6 +844,7 @@ def run_player_turn(
                 )
 
             if act_name == "done":
+                _report_directive_outcome(True, note="objectif atteint")
                 summary = str(act_args.get("summary") or decision.get("thought") or "Objectif atteint.")
                 return HandoffReport(
                     session_id=session_id,
@@ -889,10 +934,12 @@ def run_player_turn(
         if directive_ttl_remaining > 0:
             directive_ttl_remaining -= 1
             if directive_ttl_remaining == 0:
+                _report_directive_outcome(True, note="directive appliquee sans re-escalade")
                 directive = ""
 
     # En mode campagne continue sans anomalie : passage de tranche direct Joueur -> Joueur (sous-processus neuf, 0 reveil Resolveur inutile)
     if continuous and error_count == 0:
+        _report_directive_outcome(True, note="tranche continue terminee sans anomalie")
         return HandoffReport(
             session_id=session_id,
             seq=next_seq,

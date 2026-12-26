@@ -28,4 +28,5 @@ Pour les appels `pykotor` hors environnement global, utiliser `.venv\Scripts\pyt
 - est appele automatiquement en live par `Joueur` lors de l'entree en `DIALOGUE_OR_CUTSCENE` (et s'escalade vers `Resolveur` uniquement si le dialogue/terminal persiste apres `max_turns`) ;
 - s'arrete des que `ui_mode != "DIALOGUE_OR_CUTSCENE"` avec un resume JSON (`status="DIALOGUE_ENDED"`, `turns`, `choices_made`, `ended_ui_mode`) ;
 - interroge `backend.chat_json(..., agent_name="Dialogues-Quetes")` attendant `{"thought": "...", "action": "reply"|"advance"|"wait"|"done", "choice": 1..9}` ;
+- suit les choix déjà sélectionnés par réplique moteur (`dlg_speaker` + `dlg_text`) et annote `[déjà essayé]` sur les options répétées pour éviter les boucles sur les menus PNJ/terminaux à embranchements ;
 - execute `reply` (touche `1`..`9`), `advance` (touche `space` ou clic `(512, 384)`), `wait` (pause 1.0 s) ou `done`.

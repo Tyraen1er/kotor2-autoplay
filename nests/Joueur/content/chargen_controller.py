@@ -36,6 +36,7 @@ MAX_BACKEND_ERRORS = 3
 ACTION_REPEAT_BEFORE_PROBE = 3
 SCREEN_STILL_PCT = 1.25
 MAX_SONDEUR_RUNS = 2
+MAX_MAIN_MENU_SHORTCUTS = 2
 
 
 def is_in_game(gs: dict[str, Any]) -> bool:
@@ -74,7 +75,7 @@ Regles :
 2. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} apres avoir clique le champ texte.
 3. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}.
 4. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie : en jeu, ETAT MOTEUR indique ingame=true. Tant que ce n'est pas le cas, tu es encore dans la creation (choix de classe, portrait, caracteristiques, competences, dons, nom) et tu dois agir.
-5. CLAVIER D'ABORD, souris en tout dernier recours. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee (ecran des Dons : navigation horizontale uniquement). Ex. {"action": "press", "args": {"key": "right"}} avec key parmi up|down|left|right|enter|tab|1..9.
+5. CLAVIER D'ABORD, souris en tout dernier recours. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee (ecran des Dons : navigation horizontale uniquement). Tu peux passer `"repeat"` (1 a 12) sur `press` pour monter une valeur en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
 6. Si un ecran ne reagit pas comme prevu, ou pour verifier l'effet d'une touche, demande {"action": "probe", "args": {"key": "<touche a tester>", "goal": "<ce que tu veux accomplir>"}} : un centre de reflexion teste la touche, mesure son effet et te le donne au pas suivant.
 7. Les lignes « ECRAN CONNU » et les conclusions du SONDEUR viennent d'essais deja mesures sur cet ecran : applique-les plutot que de deviner. Ne repete pas une action qui n'a rien change.
 """
@@ -204,6 +205,7 @@ class CharacterCreationController:
         prev_img: Any = None
         last_action_sig = ""
         action_repeat_count = 0
+        main_menu_shortcut_tries = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
             try:
@@ -289,6 +291,11 @@ class CharacterCreationController:
                     if not _screen_still(prev_img, img):
                         action_repeat_count = 0
                     elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
+                        if entry is not None and entry.get("id"):
+                            ui_knowledge.record_failure(
+                                str(entry["id"]),
+                                reason=f"chargen_stagnation:{last_action_sig}",
+                            )
                         self._log("stagnation", step=step_idx, action=last_action_sig, count=action_repeat_count)
                         _run_sondeur(
                             "Comprendre l'ecran de creation affiche (etapes visees : attributs "
@@ -315,13 +322,34 @@ class CharacterCreationController:
                     "history": history,
                 }
 
-            # Raccourci deterministe sur le menu principal (evite un prefill vision de 2 min juste pour cliquer Nouvelle partie)
-            if use_live and ui_mode == "MAIN_MENU":
-                print(f"[CHARGEN] Pas {step_idx}/{self.max_steps} | MAIN_MENU detecte -> macro new_game directe", flush=True)
-                self._log("main_menu_shortcut", step=step_idx, macro="new_game")
-                driver_mod.run_ui_macro("new_game", remote_url=remote_url)
-                history.append("macro(new_game)")
+            # Raccourci deterministe sur le menu principal (borne a 2 essais max pour ne jamais boucler a l'infini)
+            if ui_mode != "MAIN_MENU":
+                main_menu_shortcut_tries = 0
+            elif use_live and main_menu_shortcut_tries < MAX_MAIN_MENU_SHORTCUTS:
+                main_menu_shortcut_tries += 1
+                client_size = [img.width, img.height] if img is not None else [1024, 768]
+                print(
+                    f"[CHARGEN] Pas {step_idx}/{self.max_steps} | MAIN_MENU detecte -> macro new_game directe "
+                    f"(essai {main_menu_shortcut_tries}/{MAX_MAIN_MENU_SHORTCUTS}, fenetre={client_size[0]}x{client_size[1]})",
+                    flush=True,
+                )
+                self._log(
+                    "main_menu_shortcut",
+                    step=step_idx,
+                    macro="new_game",
+                    attempt=main_menu_shortcut_tries,
+                    client_size=client_size,
+                )
+                try:
+                    driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
+                    history.append("macro(new_game)")
+                except Exception as exc:
+                    history.append(f"macro(new_game:ERREUR:{exc})")
+                    self._log("action_error", step=step_idx, action="macro", error=str(exc))
                 continue
+            elif use_live and main_menu_shortcut_tries == MAX_MAIN_MENU_SHORTCUTS:
+                main_menu_shortcut_tries += 1
+                self._log("main_menu_shortcut_exhausted", step=step_idx, attempts=MAX_MAIN_MENU_SHORTCUTS)
 
             user_prompt = "\n\n".join(
                 [
@@ -422,7 +450,14 @@ class CharacterCreationController:
                                 remote_url=remote_url,
                             )
                         elif name == "press":
-                            driver_mod.do_press(str(args.get("key", "enter")), remote_url=remote_url)
+                            rep_cnt = min(12, max(1, int(args.get("repeat", 1))))
+                            delay_s = max(0.03, min(0.5, float(args.get("delay", 0.09))))
+                            driver_mod.do_press(
+                                str(args.get("key", "enter")),
+                                repeat=rep_cnt,
+                                delay=delay_s,
+                                remote_url=remote_url,
+                            )
                         elif name == "type_text":
                             driver_mod.do_type_text(
                                 str(args.get("text", self.build["name"])),

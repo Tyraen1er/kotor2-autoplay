@@ -153,10 +153,34 @@ class UIKnowledge:
             if recipe:
                 entry["recipe"] = recipe
             entry["probes"] = int(entry.get("probes", 0)) + max(0, int(probe_count))
+            if key and clean_effect:
+                entry["failures"] = 0
+                entry["stale"] = False
             entry["updated_at"] = _utc_now_iso()
             self._save(entries)
             return entry
         return None
+
+    def record_failure(self, screen_id: str, reason: str = "") -> dict[str, Any] | None:
+        """Signale une stagnation/echec sur un ecran suppose connu : au bout de 2 echecs, le marque `stale` pour re-sondage."""
+        entries = self._load()
+        for entry in entries:
+            if entry.get("id") != screen_id:
+                continue
+            fails = int(entry.get("failures", 0)) + 1
+            entry["failures"] = fails
+            if fails >= 2:
+                entry["stale"] = True
+            if reason:
+                entry["last_failure"] = str(reason)[:160]
+            entry["updated_at"] = _utc_now_iso()
+            self._save(entries)
+            return entry
+        return None
+
+    @staticmethod
+    def is_trusted(entry: dict[str, Any] | None) -> bool:
+        return bool(entry and (entry.get("keys") or entry.get("recipe")) and not entry.get("stale"))
 
     def get(self, screen_id: str) -> dict[str, Any] | None:
         for candidate in self._load():
@@ -166,8 +190,8 @@ class UIKnowledge:
 
     @staticmethod
     def format_for_prompt(entry: dict[str, Any] | None) -> str:
-        """Synthese de ce qui est connu sur un ecran, en lignes courtes pour un prompt."""
-        if not entry:
+        """Synthese de ce qui est connu sur un ecran, en lignes courtes pour un prompt (vide si invalide/stale)."""
+        if not entry or entry.get("stale"):
             return ""
         lines: list[str] = []
         for rec in entry.get("keys", [])[:8]:

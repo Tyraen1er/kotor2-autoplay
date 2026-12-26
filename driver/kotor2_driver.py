@@ -1915,19 +1915,25 @@ def run_ui_macro(
     m = macro.strip().lower()
 
     def menu_click(x: int, y: int) -> None:
-        if a.get("client_size") == [1280, 720]:
-            x, y = {
-                (620, 340): (770, 320),
-                (620, 390): (770, 365),
-                (280, 512): (350, 480),
-                (512, 384): (640, 360),
-                (620, 540): (770, 505),
-            }.get((x, y), (round(x * 1.25), round(y * 0.9375)))
+        csize = a.get("client_size")
+        if isinstance(csize, (list, tuple)) and len(csize) == 2:
+            cw, ch = int(csize[0]), int(csize[1])
+            if [cw, ch] == [1280, 720]:
+                x, y = {
+                    (620, 340): (770, 320),
+                    (620, 355): (770, 333),
+                    (620, 390): (770, 365),
+                    (280, 512): (350, 480),
+                    (512, 384): (640, 360),
+                    (620, 540): (770, 505),
+                }.get((x, y), (round(x * 1.25), round(y * 0.9375)))
+            elif [cw, ch] != [1024, 768] and cw > 0 and ch > 0:
+                x, y = round(x * cw / 1024.0), round(y * ch / 768.0)
         do_click(x, y, backend=backend, remote_url=remote_url)
 
     if m == "new_game":
-        # Bouton "Nouvelle partie" au menu principal (1024x768)
-        menu_click(620, 340)
+        # Bouton "Nouvelle partie" au menu principal (1024x768 : (620, 355))
+        menu_click(620, 355)
         time.sleep(float(a.get("wait_s", 1.5)))
         return {"ok": True, "macro": m, "game_state": read_game_state()}
 

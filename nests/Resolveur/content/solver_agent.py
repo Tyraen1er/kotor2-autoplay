@@ -58,18 +58,26 @@ def _reasons_alike(tokens_a: list[str], tokens_b: list[str]) -> bool:
     return len(common) >= min(2, min(len(set_a), len(set_b)))
 
 
-def motif_repetition(session_id: str, reason: str) -> tuple[int, bool]:
-    """Renvoie (nombre d'escalades du Joueur de ce motif dans la session, True si le Sondeur a deja ete essaye).
+def motif_repetition(session_id: str, reason: str, module: str = "") -> tuple[int, bool]:
+    """Renvoie (nombre d'escalades du Joueur de ce motif dans le meme module de la session, True si le Sondeur a deja ete essaye).
 
     Le quota de consultations se remet a zero a chaque nouvel incident ; sans ce comptage, un blocage
-    non resolvable fait consulter le meme specialiste a l'infini.
+    non resolvable fait consulter le meme specialiste a l'infini. Filtrer par `module` (quand present)
+    evite qu'une porte verrouillee dans 3 modules differents d'une campagne continue ne declenche un faux BLOCKED.
     """
     tokens = _extract_tokens(reason or "")
+    mod_filter = (module or "").strip().lower()
     similar_ids: set[str] = set()
     count = 0
     try:
         for rep in list_incident_reports(session_id, "", from_nests={"Joueur"}):
-            if rep.status != "ESCALATE" or not _reasons_alike(tokens, _extract_tokens(rep.reason or "")):
+            if rep.status != "ESCALATE":
+                continue
+            if mod_filter:
+                rep_mod = str((rep.game_state or {}).get("module") or "").strip().lower()
+                if rep_mod and rep_mod != mod_filter:
+                    continue
+            if not _reasons_alike(tokens, _extract_tokens(rep.reason or "")):
                 continue
             count += 1
             if rep.incident_id:
@@ -222,7 +230,7 @@ def run_solver_turn(
             input_data = dict(origin.data or {}) or input_data
     screen_unknown = input_data.get("screen_known") is False or str(_get_field(input_report, "to_nest", "") or "") == "Sondeur"
     ui_mode = str(input_data.get("ui_mode") or "")
-    repeats, sondeur_tried = motif_repetition(session_id, reason)
+    repeats, sondeur_tried = motif_repetition(session_id, reason, module=cur_module)
     if sondeur_knowledge:
         repeats = max(1, repeats - 1)
 

@@ -27,7 +27,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
 from core.handoff import HandoffReport  # noqa: E402
 from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
-from core.ui_knowledge import UIKnowledge  # noqa: E402
+from core.ui_knowledge import UIKnowledge, screen_signature, signature_distance  # noqa: E402
 
 PROMPT_PATH = NEST_DIR / "documentation" / "probe_prompt.md"
 JOURNAL_NAME = "sondeur.jsonl"
@@ -177,8 +177,77 @@ def explore_screen(
     action_errors = 0
     status = "BUDGET"
     thought = ""
+    start_attempt = 1
 
-    for attempt in range(1, max(0, int(max_probes)) + 1):
+    def _apply_probe(key_to_test: str, attempt_num: int) -> bool:
+        """Execute une sonde, met a jour l'historique et re-synchronise `entry` si l'ecran a bascule."""
+        nonlocal entry, known_text, last_image, action_errors, status
+        try:
+            res = probe_driver.probe(key_to_test)
+        except Exception as exc:
+            action_errors += 1
+            history.append(f"essai {attempt_num} : {key_to_test} -> ERREUR : {exc}")
+            _log_event(session_id, {"event": "probe_error", "attempt": attempt_num, "key": key_to_test, "error": str(exc)})
+            if "STOPPED_BY_USER" in str(exc):
+                status = "STOPPED"
+                return False
+            if action_errors >= 2:
+                status = "ACTION_ERROR"
+                return False
+            return True
+        change = res.get("change") or {}
+        result["probes"] += 1
+        if change.get("changed_cells"):
+            x0, y0, x1, y1 = change.get("bbox") or (0, 0, 0, 0)
+            line = (
+                f"essai {attempt_num} : {key_to_test} -> {change.get('changed_cells')} zones touchees, "
+                f"{change.get('diff_pct')} % de l'ecran change, zone globale ({x0},{y0})-({x1},{y1})"
+            )
+        else:
+            line = f"essai {attempt_num} : {key_to_test} -> aucun changement visible"
+        history.append(line)
+        _log_event(session_id, {"event": "probe", "attempt": attempt_num, "key": key_to_test, "change": change})
+        if entry is not None:
+            try:
+                knowledge.learn(entry["id"], probe_count=1)
+            except Exception:
+                pass
+        last_image = res.get("comparison_image") or last_image
+
+        # Detection objective d'un changement d'ecran (ex. sous-ecran ouvert apres `enter`)
+        if entry is not None and entry.get("sig") and change.get("changed_cells"):
+            try:
+                after_img = res.get("after_image") or probe_driver.capture()
+                if after_img is not None:
+                    after_sig = screen_signature(after_img)
+                    if signature_distance(entry.get("sig"), after_sig) > knowledge.threshold:
+                        prev_id = entry["id"]
+                        knowledge.learn(prev_id, key=key_to_test, effect="fait basculer vers un autre ecran")
+                        new_entry, new_created = knowledge.ensure_screen(after_img)
+                        entry = new_entry
+                        known_text = UIKnowledge.format_for_prompt(entry)
+                        history.append(f"  -> changement d'ecran detecte ({prev_id} -> {entry['id']})")
+                        _log_event(
+                            session_id,
+                            {"event": "screen_changed", "from_screen": prev_id, "to_screen": entry["id"], "new": new_created},
+                        )
+            except Exception:
+                pass
+        return True
+
+    # Si `first_key` est fourni par l'appelant (ex. action `probe` de chargen), sonder tout de suite sans gaspiller un appel Vision !
+    fk = str(first_key or "").strip().lower()
+    if fk and fk in ALLOWED_KEYS and int(max_probes) >= 1 and not STOP_REQUEST_PATH.is_file():
+        ok_first = _apply_probe(fk, 1)
+        if not ok_first:
+            result["status"] = status
+            result["history"] = history
+            result["learned"] = learned_all
+            _log_event(session_id, {"event": "end", **{k: result.get(k) for k in ("status", "probes")}})
+            return result
+        start_attempt = 2
+
+    for attempt in range(start_attempt, max(0, int(max_probes)) + 1):
         if STOP_REQUEST_PATH.is_file():
             status = "STOPPED"
             break
@@ -193,7 +262,7 @@ def explore_screen(
             blocks.append("ESSAIS DEJA FAITS SUR CET ECRAN :\n" + "\n".join(history))
         else:
             blocks.append("Aucun essai n'a encore ete fait sur cet ecran.")
-        if attempt > 1 and last_image is not img:
+        if (attempt > 1 or start_attempt > 1) and last_image is not img:
             blocks.append("L'image montre la zone qui a change lors du dernier essai, a gauche AVANT, a droite APRES.")
         blocks.append("Reponds uniquement avec le JSON attendu.")
         try:
@@ -219,8 +288,6 @@ def explore_screen(
             _log_event(session_id, {"event": "learned", **item})
 
         next_key = str(decision.get("next_key") or "").strip().lower()
-        if attempt == 1 and first_key and not history:
-            next_key = str(first_key).strip().lower()
         if decision.get("done") or not next_key:
             status = "RESOLVED"
             _log_event(session_id, {"event": "resolved", "attempt": attempt, "thought": thought})
@@ -234,37 +301,8 @@ def explore_screen(
             history.append(f"essai {attempt} : touche '{next_key}' deja testee 2 fois sur cet ecran, choisis-en une autre")
             continue
 
-        try:
-            res = probe_driver.probe(next_key)
-        except Exception as exc:
-            action_errors += 1
-            history.append(f"essai {attempt} : {next_key} -> ERREUR : {exc}")
-            _log_event(session_id, {"event": "probe_error", "attempt": attempt, "key": next_key, "error": str(exc)})
-            if "STOPPED_BY_USER" in str(exc):
-                status = "STOPPED"
-                break
-            if action_errors >= 2:
-                status = "ACTION_ERROR"
-                break
-            continue
-        change = res.get("change") or {}
-        result["probes"] += 1
-        if change.get("changed_cells"):
-            x0, y0, x1, y1 = change.get("bbox") or (0, 0, 0, 0)
-            line = (
-                f"essai {attempt} : {next_key} -> {change.get('changed_cells')} zones touchees, "
-                f"{change.get('diff_pct')} % de l'ecran change, zone globale ({x0},{y0})-({x1},{y1})"
-            )
-        else:
-            line = f"essai {attempt} : {next_key} -> aucun changement visible"
-        history.append(line)
-        _log_event(session_id, {"event": "probe", "attempt": attempt, "key": next_key, "change": change})
-        if entry is not None:
-            try:
-                knowledge.learn(entry["id"], probe_count=1)
-            except Exception:
-                pass
-        last_image = res.get("comparison_image") or last_image
+        if not _apply_probe(next_key, attempt):
+            break
 
     result["status"] = status
     result["history"] = history

@@ -24,10 +24,17 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
         sys.path.insert(0, _p)
 
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core.paths import STOP_REQUEST_PATH  # noqa: E402
 from core.specialist_runner import load_nest_module  # noqa: E402
+from core.ui_knowledge import UIKnowledge  # noqa: E402
+
+ACTION_REPEAT_BEFORE_PROBE = 3
+MAX_SONDEUR_RUNS = 2
+SCREEN_STILL_PCT = 1.25
 
 LEVELUP_SYSTEM_PROMPT = """Tu es le controleur de montee de niveau KotOR 2 (fenetre 1024x768).
 Tu recois le plan de build (attribut prioritaire si niveau multiple de 4, competences, dons, pouvoirs) et l'etat/capture HD courant.
+Si un bloc "ECRAN CONNU" est fourni, il provient de verifications empiriques sur CE jeu : suis ses touches et regles en priorite.
 Retourne UNIQUEMENT un objet JSON strict :
 {
   "step": "levelup_open|attributes|skills|feats|powers|confirm|hud_ingame",
@@ -35,15 +42,18 @@ Retourne UNIQUEMENT un objet JSON strict :
   "actions": [
     {"action": "click", "args": {"x": 512, "y": 384}},
     {"action": "scroll", "args": {"clicks": -3, "x": 300, "y": 320}},
-    {"action": "press", "args": {"key": "enter"}},
+    {"action": "press", "args": {"key": "enter", "repeat": 1}},
+    {"action": "probe", "args": {"objective": "comment interagir avec cet ecran de montee de niveau", "first_key": "tab"}},
     {"action": "wait", "args": {"seconds": 1.0}},
     {"action": "done", "args": {"summary": "Montee de niveau terminee"}}
   ]
 }
 Regles :
 1. Propose 1 a 3 actions precises par tour.
-2. Utilise {"action": "scroll", "args": {"clicks": -3, "x": ..., "y": ...}} pour faire defiler les listes de dons ou pouvoirs au-dela de 6 lignes.
-3. Des que ui_mode == HUD_INGAME apres validation, retourne immediatement {"action": "done", ...}.
+2. Pour `press`, tu peux passer `"repeat": 1..12` afin de repeter une touche en un seul appel.
+3. Utilise {"action": "scroll", "args": {"clicks": -3, "x": ..., "y": ...}} pour faire defiler les listes de dons ou pouvoirs au-dela de 6 lignes.
+4. Si un ecran ne reagit pas comme attendu, appelle {"action": "probe", "args": {"objective": "...", "first_key": "..."}} pour laisser le Sondeur tester les touches.
+5. Des que ui_mode == HUD_INGAME apres validation, retourne immediatement {"action": "done", ...}.
 """
 
 
@@ -71,12 +81,16 @@ class LevelUpController:
         max_steps: int = 16,
         dry_run: bool = False,
         driver_adapter: Any = None,
+        max_probes: int = 8,
+        ui_knowledge: UIKnowledge | None = None,
     ) -> None:
         self.backend = backend
         self.plan = get_levelup_plan(archetype=archetype, current_level=current_level)
         self.max_steps = int(max_steps)
         self.dry_run = bool(dry_run)
         self.driver_adapter = driver_adapter
+        self.max_probes = max(2, int(max_probes))
+        self.ui_knowledge = ui_knowledge
 
     def _call_backend(self, user_prompt: str, image: Any = None) -> dict[str, Any]:
         mime, image_b64 = encode_pil_image_b64(image, max_width=768, fmt="JPEG", quality=88)
@@ -103,10 +117,64 @@ class LevelUpController:
 
             remote_url = driver_mod.resolve_remote_url("auto")
 
+        ui_knowledge = self.ui_knowledge or getattr(self.driver_adapter, "ui_knowledge", None) or UIKnowledge()
         history: list[str] = []
         last_gs: dict[str, Any] = {}
+        sondeur_notes: list[str] = []
+        sondeur_runs = 0
+        prev_img: Any = None
+        last_action_sig = ""
+        action_repeat_count = 0
+
+        def _screen_still(before: Any, after: Any) -> bool:
+            if before is None or after is None:
+                return False
+            try:
+                import kotor2_driver as _drv  # type: ignore[no-redef]
+
+                return _drv.compute_screen_diff_pct(before, after, center_only=True) < SCREEN_STILL_PCT
+            except Exception:
+                return False
+
+        def _run_sondeur(objective: str, first_key: str = "", step_idx: int = 0) -> None:
+            nonlocal sondeur_runs, prev_img
+            sondeur_mod = load_nest_module("Sondeur", "content/probe_agent.py")
+            probe_driver = getattr(self.driver_adapter, "probe_driver", None) if self.driver_adapter is not None else None
+            if probe_driver is None and use_live:
+                probe_driver = sondeur_mod.LiveProbeDriver(driver_mod, remote_url)
+            if probe_driver is None:
+                probe_driver = sondeur_mod.DryProbeDriver()
+            try:
+                res = sondeur_mod.explore_screen(
+                    self.backend,
+                    objective=objective,
+                    probe_driver=probe_driver,
+                    knowledge=ui_knowledge,
+                    max_probes=self.max_probes,
+                    first_key=first_key,
+                    session_id=f"levelup_{time.strftime('%Y%m%d_%H%M%S')}_step{step_idx}",
+                )
+            except Exception:
+                return
+            sondeur_runs += 1
+            gained = str(res.get("knowledge_text") or "").strip()
+            if res.get("summary"):
+                gained = (gained + "\n" if gained else "") + f"Marche a suivre : {res['summary']}"
+            if gained:
+                sondeur_notes.append(gained)
+            prev_img = None
 
         for step_idx in range(1, self.max_steps + 1):
+            if STOP_REQUEST_PATH.is_file():
+                return {
+                    "ok": False,
+                    "steps": step_idx - 1,
+                    "status": "STOPPED_BY_USER",
+                    "plan": self.plan,
+                    "game_state": last_gs,
+                    "history": history,
+                }
+
             img: Any = None
             ui_mode = "MODAL_GUI"
             if self.driver_adapter is not None and hasattr(self.driver_adapter, "observe"):
@@ -135,15 +203,45 @@ class LevelUpController:
                     "history": history,
                 }
 
-            user_prompt = "\n\n".join(
+            known_text = ""
+            if img is not None:
+                try:
+                    entry, _dist = ui_knowledge.match(img)
+                    known_text = UIKnowledge.format_for_prompt(entry)
+                    if not _screen_still(prev_img, img):
+                        action_repeat_count = 0
+                    elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
+                        if entry is not None and entry.get("id"):
+                            ui_knowledge.record_failure(
+                                str(entry["id"]),
+                                reason=f"levelup_stagnation:{last_action_sig}",
+                            )
+                        _run_sondeur(
+                            "Comprendre l'ecran de montee de niveau affiche et comment valider les choix.",
+                            step_idx=step_idx,
+                        )
+                        action_repeat_count = 0
+                        continue
+                except Exception:
+                    pass
+                prev_img = img
+
+            prompt_parts = [
+                f"PAS LEVELUP : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
+                f"PLAN MONTEE DE NIVEAU :\n{json.dumps(self.plan, ensure_ascii=False, indent=2)}",
+                f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
+            ]
+            if known_text:
+                prompt_parts.append(f"ECRAN CONNU (verifie par le Sondeur) :\n{known_text}")
+            if sondeur_notes:
+                prompt_parts.append("RAPPORT DU SONDEUR (test empirique sur l'ecran courant) :\n" + sondeur_notes[-1])
+            prompt_parts.extend(
                 [
-                    f"PAS LEVELUP : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
-                    f"PLAN MONTEE DE NIVEAU :\n{json.dumps(self.plan, ensure_ascii=False, indent=2)}",
-                    f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
                     "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
                     "Retourne uniquement le JSON strict attendu.",
                 ]
             )
+            user_prompt = "\n\n".join(prompt_parts)
             decision = self._call_backend(user_prompt, image=img)
             actions = decision.get("actions") or []
             if not isinstance(actions, list):
@@ -154,6 +252,12 @@ class LevelUpController:
                     continue
                 name = str(act.get("action") or "").strip().lower()
                 args = act.get("args") if isinstance(act.get("args"), dict) else {}
+                sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+                if sig == last_action_sig:
+                    action_repeat_count += 1
+                else:
+                    last_action_sig = sig
+                    action_repeat_count = 1
                 history.append(f"{name}({args.get('clicks') or args.get('key') or args.get('summary') or ''})")
 
                 if name == "done":
@@ -166,6 +270,15 @@ class LevelUpController:
                         "game_state": last_gs,
                         "history": history,
                     }
+
+                if name == "probe":
+                    if sondeur_runs < MAX_SONDEUR_RUNS:
+                        _run_sondeur(
+                            str(args.get("objective") or "Explorer cet ecran de montee de niveau."),
+                            first_key=str(args.get("first_key") or ""),
+                            step_idx=step_idx,
+                        )
+                    break
 
                 if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
                     self.driver_adapter.execute(name, args)
@@ -187,7 +300,15 @@ class LevelUpController:
                             remote_url=remote_url,
                         )
                     elif name == "press":
-                        driver_mod.do_press(str(args.get("key", "enter")), remote_url=remote_url)
+                        key = str(args.get("key", "enter"))
+                        try:
+                            repeat = max(1, min(12, int(args.get("repeat", 1) or 1)))
+                        except (TypeError, ValueError):
+                            repeat = 1
+                        for rep_idx in range(repeat):
+                            driver_mod.do_press(key, remote_url=remote_url)
+                            if rep_idx + 1 < repeat:
+                                time.sleep(0.15)
                     elif name == "wait":
                         time.sleep(min(8.0, max(0.2, float(args.get("seconds", 1.0)))))
 
