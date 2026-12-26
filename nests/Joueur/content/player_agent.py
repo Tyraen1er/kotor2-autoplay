@@ -417,9 +417,13 @@ def run_player_turn(
         except Exception:
             pass
 
-    grace_steps_remaining = min(2, directive_ttl_remaining) if directive else 0
+    grace_steps_remaining = (
+        min(2, directive_ttl_remaining)
+        if (directive and incoming_from in ("Resolveur", "Sondeur"))
+        else 0
+    )
     detector = StuckDetector()
-    auto_saver = AutoSaveManager(session_id=session_id, create_named_save=not dry_run)
+    auto_saver = AutoSaveManager(session_id=session_id, create_named_save=not dry_run, max_periodic_saves=20)
     npc_tracker = NpcInteractionTracker(session_id=session_id)
     exploration_tracker = ExplorationTracker(session_id=session_id)
 
@@ -588,6 +592,35 @@ def run_player_turn(
                 pass
 
         fb_low = feedback_diff.lower()
+        # Memoriser automatiquement toute porte/coffre verrouille signale dans feedback_log (meme hors `navigate`)
+        if (
+            use_live_driver
+            and "verrouill" in fb_low
+            and last_gs.get("module")
+            and last_gs.get("x") is not None
+            and last_gs.get("y") is not None
+        ):
+            try:
+                import math
+
+                cur_m = str(last_gs.get("module") or "").strip().lower()
+                amap_lk = _get_cached_area_map(cur_m)
+                if amap_lk is not None:
+                    px, py = float(last_gs["x"]), float(last_gs["y"])
+                    nearest_lk = None
+                    nearest_d = 4.5
+                    for p in amap_lk.pois:
+                        if not isinstance(p, dict) or p.get("kind") not in ("door", "container"):
+                            continue
+                        d = math.hypot(float(p.get("x", 0.0)) - px, float(p.get("y", 0.0)) - py)
+                        if d < nearest_d:
+                            nearest_d = d
+                            nearest_lk = p
+                    if nearest_lk and (nearest_lk.get("tag") or nearest_lk.get("name")):
+                        exploration_tracker.mark_locked(cur_m, str(nearest_lk.get("tag") or nearest_lk.get("name")))
+            except Exception:
+                pass
+
         if (
             use_live_driver
             and not last_gs.get("combat")
@@ -631,8 +664,8 @@ def run_player_turn(
         )
         if stuck is not None:
             inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
-            # Feedback negatif : si une directive Resolveur etait active, on la declasse ; si stagnation sur ecran "connu", on l'invalide.
-            if directive or stuck["trigger"] == "PARTY_WIPED":
+            # Feedback negatif : ne pas blamer une directive neuve au pas 1 avant sa 1re action (sauf PARTY_WIPED).
+            if (directive and step_idx > 1) or stuck["trigger"] == "PARTY_WIPED":
                 _report_directive_outcome(False, note=stuck["reason"])
             if stuck["trigger"] == "VISUAL_STAGNATION" and img is not None:
                 try:
@@ -820,16 +853,22 @@ def run_player_turn(
                         driver_adapter.pause_safe()
                     except Exception:
                         pass
+                voluntary_to_nest = "Resolveur"
+                if suggested == "Sondeur":
+                    sondeur_count = max(unknown_screen_escalations, _count_session_sondeur_turns(session_id))
+                    unknown_screen_escalations = sondeur_count + 1
+                    if sondeur_count < MAX_SONDEUR_ESCALATIONS_PER_TURN:
+                        voluntary_to_nest = "Sondeur"
                 return HandoffReport(
                     session_id=session_id,
                     seq=next_seq,
                     from_nest="Joueur",
-                    # Menu ou ecran inconnu : le Sondeur elucide ses commandes au clavier (methode probe).
-                    to_nest="Sondeur" if suggested == "Sondeur" else "Resolveur",
+                    # Menu ou ecran inconnu : le Sondeur elucide ses commandes au clavier (plafonne par session).
+                    to_nest=voluntary_to_nest,
                     incident_id=inc_id,
                     status="ESCALATE",
                     reason=reason,
-                    question=reason if suggested == "Sondeur" else "",
+                    question=reason if voluntary_to_nest == "Sondeur" else "",
                     screenshot_path=last_shot_path,
                     game_state=last_gs,
                     data={
@@ -947,8 +986,8 @@ def run_player_turn(
             to_nest="Joueur",
             status="CONTINUE",
             reason=f"Tranche de {max_steps} pas terminée sans anomalie (mode continu).",
-            directive=directive if directive_ttl_remaining > 0 else goal,
-            directive_ttl_steps=max(1, directive_ttl_remaining) if directive_ttl_remaining > 0 else 4,
+            directive=directive if directive_ttl_remaining > 0 else "",
+            directive_ttl_steps=max(1, directive_ttl_remaining) if directive_ttl_remaining > 0 else 0,
             game_state=last_gs,
             summary_md=f"Poursuite continue ({max_steps} pas exécutés). Dernières actions : {', '.join(action_labels[-5:])}",
         )

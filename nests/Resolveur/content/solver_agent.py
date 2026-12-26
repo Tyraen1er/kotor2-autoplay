@@ -192,6 +192,33 @@ def run_solver_turn(
     active_image_path = "" if (dry_run or has_v3_dlg_text) else screenshot_path
     remaining_consults = max(0, int(max_consultations) - len(consulted))
     synthesis = _format_consulted_synthesis(consulted)
+
+    input_data = dict(_get_field(input_report, "data", {}) or {})
+    input_from = str(_get_field(input_report, "from_nest", "") or "")
+    # Retour d'un specialiste ou du Sondeur : restaurer le motif, le resume et le contexte de l'escalade d'origine du Joueur
+    # pour que TacticsMemory, motif_repetition et le prompt restent indexes sur le vrai blocage.
+    sondeur_knowledge = ""
+    if input_from == "Sondeur":
+        sondeur_knowledge = str(_get_field(input_report, "directive", "") or "").strip()
+    if input_from in CONSULTABLE_NESTS:
+        try:
+            origin = next(
+                (
+                    rep
+                    for rep in list_incident_reports(session_id, incident_id, from_nests={"Joueur"})
+                    if rep.status == "ESCALATE"
+                ),
+                None,
+            )
+        except Exception:
+            origin = None
+        if origin is not None:
+            reason = origin.reason or reason
+            summary_md = origin.summary_md or summary_md
+            input_data = dict(origin.data or {}) or input_data
+            if not game_state.get("module") and (origin.game_state or {}).get("module"):
+                game_state["module"] = (origin.game_state or {})["module"]
+
     cur_module = str(game_state.get("module") or "")
     past_tactics = mem_store.query_similar(cur_module, reason, summary_md=summary_md, limit=3)
     tactics_block = TacticsMemory.format_for_prompt(past_tactics)
@@ -207,27 +234,6 @@ def run_solver_turn(
             f"Options :\n{replies_fmt or '  (aucun choix numéroté)'}"
         )
 
-    input_data = dict(_get_field(input_report, "data", {}) or {})
-    input_from = str(_get_field(input_report, "from_nest", "") or "")
-    # Reponse du Sondeur : retrouver la raison et le contexte de l'escalade d'origine.
-    sondeur_knowledge = ""
-    if input_from == "Sondeur":
-        sondeur_knowledge = str(_get_field(input_report, "directive", "") or "").strip()
-        try:
-            origin = next(
-                (
-                    rep
-                    for rep in list_incident_reports(session_id, incident_id, from_nests={"Joueur"})
-                    if rep.status == "ESCALATE"
-                ),
-                None,
-            )
-        except Exception:
-            origin = None
-        if origin is not None:
-            reason = origin.reason or reason
-            summary_md = summary_md or origin.summary_md
-            input_data = dict(origin.data or {}) or input_data
     screen_unknown = input_data.get("screen_known") is False or str(_get_field(input_report, "to_nest", "") or "") == "Sondeur"
     ui_mode = str(input_data.get("ui_mode") or "")
     repeats, sondeur_tried = motif_repetition(session_id, reason, module=cur_module)

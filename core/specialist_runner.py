@@ -64,7 +64,23 @@ def _format_tool_catalog(tools: dict[str, Any]) -> str:
         else:
             doc = (getattr(entry, "__doc__", None) or "").strip().splitlines()
             summary = doc[0] if doc else "Outil Python"
-            lines.append(f"- `{name}`: {summary}")
+            args_part = ""
+            if callable(entry):
+                try:
+                    sig = inspect.signature(entry)
+                    param_specs: dict[str, str] = {}
+                    for pname, param in sig.parameters.items():
+                        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                            continue
+                        if param.default is inspect.Parameter.empty:
+                            param_specs[pname] = "requis"
+                        else:
+                            param_specs[pname] = f"defaut={param.default!r}"
+                    if param_specs:
+                        args_part = f" | args: {json.dumps(param_specs, ensure_ascii=False)}"
+                except (TypeError, ValueError):
+                    pass
+            lines.append(f"- `{name}`: {summary}{args_part}")
     return "\n".join(lines)
 
 

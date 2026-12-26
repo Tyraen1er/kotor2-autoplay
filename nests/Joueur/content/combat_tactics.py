@@ -224,9 +224,14 @@ class TacticalCombatController:
 
             if driver_adapter is not None and hasattr(driver_adapter, "press"):
                 driver_adapter.press(tactic["key"])
+                if tactic["kind"] == "switch_party_heal":
+                    driver_adapter.press(self.heal_key)
             elif driver_mod is not None:
                 driver_mod.do_press(tactic["key"], hold=0.08, remote_url=remote_url)
                 time.sleep(0.18)
+                if tactic["kind"] == "switch_party_heal":
+                    driver_mod.do_press(self.heal_key, hold=0.08, remote_url=remote_url)
+                    time.sleep(0.18)
 
             if driver_adapter is not None and hasattr(driver_adapter, "step"):
                 st = driver_adapter.step(duration=step_duration) or {}

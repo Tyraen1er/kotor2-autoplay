@@ -356,8 +356,16 @@ def run_sondeur_turn(
     if res.get("summary"):
         directive = _truncate_lines(f"{directive}\nMarche a suivre : {res['summary']}")
     caller = input_report.from_nest if input_report else ""
-    to_nest = caller if caller in ("Joueur", "Resolveur", "Organisateur") else "Joueur"
-    status = "RESUME" if res.get("status") in ("RESOLVED", "BUDGET") else str(res.get("status") or "ERROR")
+    explore_status = str(res.get("status") or "ERROR")
+    if explore_status == "STOPPED":
+        to_nest = "Organisateur"
+        status = "STOPPED_BY_USER"
+    elif explore_status in ("BACKEND_ERROR", "ACTION_ERROR"):
+        to_nest = "Resolveur" if caller == "Joueur" else "Organisateur"
+        status = "ESCALATE" if to_nest == "Resolveur" else explore_status
+    else:
+        to_nest = caller if caller in ("Joueur", "Resolveur", "Organisateur") else "Joueur"
+        status = "RESUME" if explore_status in ("RESOLVED", "BUDGET") else explore_status
     return HandoffReport(
         session_id=session_id,
         seq=next_seq,

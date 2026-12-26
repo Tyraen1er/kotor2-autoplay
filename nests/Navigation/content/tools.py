@@ -150,14 +150,30 @@ def plan_route(
     x: float | None = None,
     y: float | None = None,
     map_path: str = "",
+    module_hint: str = "",
 ) -> dict[str, Any]:
     """Planifie un itineraire multi-waypoints depuis la carte sectorisee et liste les portes sur le trajet."""
     path = Path(map_path) if map_path else DEFAULT_MAP_JSON
-    if not path.is_file():
-        return {"ok": False, "error": f"Carte introuvable: {path}"}
+    mod_hint = str(module_hint or "").strip().lower()
+    if mod_hint == "dry_run":
+        mod_hint = ""
 
     try:
-        amap = drv_sm.AreaSectorMap.load(path)
+        amap: drv_sm.AreaSectorMap | None = None
+        if path.is_file():
+            loaded = drv_sm.AreaSectorMap.load(path)
+            if not mod_hint or loaded.module.lower() == mod_hint:
+                amap = loaded
+
+        if amap is None:
+            if mod_hint and not map_path:
+                rebuilt = rebuild_live_module_map(mod_hint, x=x, y=y)
+                if not rebuilt.get("ok"):
+                    return {"ok": False, "error": f"Reconstruction carte '{mod_hint}' echouee: {rebuilt.get('error')}"}
+                amap = drv_sm.AreaSectorMap.load(path)
+            else:
+                return {"ok": False, "error": f"Carte introuvable: {path}"}
+
         pc = amap.pc_initial or {}
         sx = float(x) if x is not None else float(pc.get("x", 0.0))
         sy = float(y) if y is not None else float(pc.get("y", 0.0))

@@ -26,6 +26,11 @@ _TERMINAL_STATUSES = {
     "FAILED",
     "ESCALATE_USER",
     "STUCK_FINAL",
+    "STOPPED",
+    "STOPPED_BY_USER",
+    "BLOCKED",
+    "BACKEND_ERROR",
+    "ACTION_ERROR",
 }
 
 

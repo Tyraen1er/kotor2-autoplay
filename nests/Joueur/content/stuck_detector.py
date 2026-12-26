@@ -125,6 +125,8 @@ class StuckDetector:
             exp_mod = (expected_module or self._last_module or "").strip().lower()
             if exp_mod and cur_mod != exp_mod:
                 self._last_module = cur_mod
+                self._pos_history.clear()
+                self._target_hp_history.clear()
                 if not grace_active:
                     return self._result(
                         "MODULE_CHANGED",
@@ -179,7 +181,7 @@ class StuckDetector:
                     math.hypot(last3[i][0] - last3[i - 1][0], last3[i][1] - last3[i - 1][1])
                     for i in range(1, len(last3))
                 )
-                if len(actions) >= 3 and net3 < 0.45 and step_sum3 < 0.45:
+                if not grace_active and len(actions) >= 3 and net3 < 0.45 and step_sum3 < 0.45:
                     return self._result(
                         "SPATIAL_STAGNATION_OR_OSCILLATION",
                         "medium",
@@ -192,7 +194,7 @@ class StuckDetector:
                 cx = sum(p[0] for p in last4) / 4.0
                 cy = sum(p[1] for p in last4) / 4.0
                 radius = max(math.hypot(p[0] - cx, p[1] - cy) for p in last4)
-                if radius < 1.2:
+                if not grace_active and radius < 1.2:
                     return self._result(
                         "SPATIAL_STAGNATION_OR_OSCILLATION",
                         "medium",
@@ -246,7 +248,7 @@ class StuckDetector:
                         )
 
         dr_hits = sum(1 for ln in cb_lines if _DR_BURST_RE.search(ln))
-        if dr_hits >= 2:
+        if dr_hits >= 2 and not grace_active:
             return self._result(
                 "COMBAT_CRISIS",
                 "medium",
@@ -262,7 +264,7 @@ class StuckDetector:
                 self._target_hp_history = self._target_hp_history[-8:]
             th_hist = [v for v in self._target_hp_history if v is not None]
 
-        if state.get("combat") and len(th_hist) >= 3:
+        if state.get("combat") and len(th_hist) >= 3 and not grace_active:
             last3_hp = th_hist[-3:]
             if min(last3_hp) >= last3_hp[0] and last3_hp[0] > 0:
                 return self._result(

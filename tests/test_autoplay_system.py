@@ -1775,6 +1775,196 @@ class TestAutoplaySystem(unittest.TestCase):
             shutil.rmtree(sdir, ignore_errors=True)
             STOP_REQUEST_PATH.unlink(missing_ok=True)
 
+    def test_audit_fixes_relay_memory_combat_and_catalog(self) -> None:
+        """Verifie les 6 corrections d'audit (Resolveur origin, CONTINUE sans goal en directive, grace combat/tab+heal, Sondeur cap/STOPPED, signatures outils)."""
+        import shutil
+
+        from core.handoff import HandoffReport, write_report
+        from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH
+        from core.specialist_runner import _format_tool_catalog, load_nest_module, load_nest_tools
+        from core.tactics_memory import TacticsMemory
+
+        tmp = Path(tempfile.mkdtemp(prefix="k2_audit6_"))
+        sid = f"test_audit6_{os.getpid()}"
+        sdir = SESSIONS_DIR / sid
+        shutil.rmtree(sdir, ignore_errors=True)
+        try:
+            # 1. Resolveur restaure la raison d'origine du Joueur au retour d'un specialiste -> TacticsMemory indexe sur le vrai blocage
+            solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
+            tmem = TacticsMemory(path=tmp / "tactics_memory.json")
+            inc_id = f"{sid}-inc-0001"
+            write_report(
+                HandoffReport(
+                    session_id=sid,
+                    seq=1,
+                    from_nest="Joueur",
+                    to_nest="Resolveur",
+                    incident_id=inc_id,
+                    status="ESCALATE",
+                    reason="Porte verrouillee devant le sas d'infirmerie.",
+                    summary_md="Bloque devant la porte d'infirmerie.",
+                    game_state={"module": "101per"},
+                )
+            )
+            spec_reply = HandoffReport(
+                session_id=sid,
+                seq=3,
+                from_nest="Enigmes",
+                to_nest="Resolveur",
+                incident_id=inc_id,
+                status="RESPONSE",
+                reason="Le code du sas est 3-17-13.",
+                summary_md="### Diagnostic (Enigmes)\nCode 3-17-13.",
+                game_state={"module": "101per"},
+            )
+            solver_prompts: list[str] = []
+
+            class SolverRecBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    solver_prompts.append(str(kwargs.get("user_text") or ""))
+                    return {"thought": "OK", "decision": "resume_player", "directive": "Entrer le code 3-17-13 sur la console."}
+
+            out_rep = solver_mod.run_solver_turn(
+                SolverRecBackend(),
+                spec_reply,
+                session_id=sid,
+                next_seq=4,
+                consulted_reports=[spec_reply],
+                dry_run=True,
+                tactics_memory=tmem,
+            )
+            self.assertEqual(out_rep.to_nest, "Joueur")
+            self.assertIn("Porte verrouillee devant le sas d'infirmerie", solver_prompts[0])
+            hits = tmem.query_similar(module="101per", reason="Porte verrouillee sas")
+            self.assertEqual(len(hits), 1)
+            self.assertIn("3-17-13", hits[0]["directive"])
+
+            # 2. Mode --continuous : CONTINUE sans directive active ne copie PAS goal dans report.directive
+            player_mod = load_nest_module("Joueur", "content/player_agent.py")
+
+            class WaitBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    return {"thought": "Attente", "actions": [{"action": "wait", "args": {"seconds": 0.01}}]}
+
+            class SimpleHudAdapter:
+                def observe(self) -> dict[str, Any]:
+                    return {
+                        "game_state": {"fresh": True, "ingame": True, "leader_valid": True, "module": "101per", "paused": True},
+                        "ui_mode": "HUD_INGAME",
+                    }
+
+                def execute(self, action: str, args: dict[str, Any]) -> None:
+                    del action, args
+
+            cont_rep = player_mod.run_player_turn(
+                backend=WaitBackend(),
+                input_report=None,
+                session_id=sid,
+                next_seq=5,
+                max_steps=1,
+                driver_adapter=SimpleHudAdapter(),
+                goal="Explorer Peragus",
+                continuous=True,
+            )
+            self.assertEqual(cont_rep.status, "CONTINUE")
+            self.assertEqual(cont_rep.directive, "")
+            self.assertEqual(cont_rep.directive_ttl_steps, 0)
+
+            # 3. StuckDetector respecte grace_active sur [RD/RES] + combat_tactics enchaine tab + heal_key dans le meme round
+            stuck_mod = load_nest_module("Joueur", "content/stuck_detector.py")
+            det = stuck_mod.StuckDetector()
+            dr_lines = ["[RD/RÉS] Droide absorbe 10.", "[RD/RÉS] Droide absorbe 8."]
+            self.assertIsNone(
+                det.evaluate(
+                    gs={"combat": True, "hp": 50, "max_hp": 50},
+                    screen_diff_pct=5.0,
+                    action_history=[],
+                    feedback_lines="",
+                    combat_lines=dr_lines,
+                    ui_mode="HUD_INGAME",
+                    error_count=0,
+                    grace_active=True,
+                )
+            )
+            combat_mod = load_nest_module("Joueur", "content/combat_tactics.py")
+            pressed_keys: list[str] = []
+
+            class CompHealAdapter:
+                def read_state(self) -> dict[str, Any]:
+                    return {
+                        "combat": True,
+                        "solo": False,
+                        "hp": 50,
+                        "max_hp": 50,
+                        "party_members": [{"slot": 1, "name": "Atton", "hp": 5, "max_hp": 40}],
+                    }
+
+                def press(self, key: str) -> None:
+                    pressed_keys.append(key)
+
+                def step(self, duration: float = 4.2) -> dict[str, Any]:
+                    del duration
+                    return {"combat_log_diff": "Atton soigne.", "feedback_log_diff": ""}
+
+            tctrl = combat_mod.TacticalCombatController(tactics_memory=tmem)
+            tctrl.run_tactical_rounds(rounds=1, driver_adapter=CompHealAdapter())
+            self.assertEqual(pressed_keys, ["tab", "4"])
+
+            # 4. Escalade volontaire vers Sondeur plafonnee apres 2 tours + Sondeur STOPPED -> Organisateur/STOPPED_BY_USER
+            for seq_s in (10, 11):
+                write_report(
+                    HandoffReport(
+                        session_id=sid,
+                        seq=seq_s,
+                        from_nest="Sondeur",
+                        to_nest="Joueur",
+                        incident_id=f"{sid}-inc-{seq_s:04d}",
+                        status="RESUME",
+                    )
+                )
+
+            class EscalateSondeurBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    return {"thought": "inconnu", "actions": [{"action": "escalate", "args": {"reason": "menu", "suggested_nest": "Sondeur"}}]}
+
+            vol_rep = player_mod.run_player_turn(
+                backend=EscalateSondeurBackend(),
+                input_report=None,
+                session_id=sid,
+                next_seq=12,
+                max_steps=1,
+                driver_adapter=SimpleHudAdapter(),
+            )
+            self.assertEqual(vol_rep.to_nest, "Resolveur")
+
+            sondeur_mod = load_nest_module("Sondeur", "content/probe_agent.py")
+            STOP_REQUEST_PATH.write_text("hotkey:F12\n", encoding="utf-8")
+            try:
+                stop_rep = sondeur_mod.run_sondeur_turn(
+                    WaitBackend(),
+                    input_report=HandoffReport(session_id=sid, seq=13, from_nest="Joueur", to_nest="Sondeur", status="ESCALATE"),
+                    session_id=sid,
+                    next_seq=14,
+                    dry_run=True,
+                )
+                self.assertEqual(stop_rep.to_nest, "Organisateur")
+                self.assertEqual(stop_rep.status, "STOPPED_BY_USER")
+            finally:
+                STOP_REQUEST_PATH.unlink(missing_ok=True)
+
+            # 5. _format_tool_catalog expose les noms d'arguments des outils Navigation et Dialogues-Quetes
+            nav_cat = _format_tool_catalog(load_nest_tools("Navigation"))
+            dlg_cat = _format_tool_catalog(load_nest_tools("Dialogues-Quetes"))
+            self.assertIn("target", nav_cat)
+            self.assertIn("module_hint", nav_cat)
+            self.assertIn("positions_xy", nav_cat)
+            self.assertIn("save_name", dlg_cat)
+            self.assertIn("module_name", dlg_cat)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(sdir, ignore_errors=True)
+            STOP_REQUEST_PATH.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()
