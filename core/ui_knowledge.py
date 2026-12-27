@@ -142,9 +142,13 @@ class UIKnowledge:
             clean_effect = (effect or "").strip()
             if key and clean_effect:
                 keys = [k for k in entry.get("keys", []) if not (k.get("key") == key and not (k.get("effect") or "").strip())]
-                known = next((k for k in keys if k.get("key") == key and k.get("effect") == clean_effect), None)
+                known = next((k for k in keys if k.get("key") == key), None)
                 if known is not None:
-                    known["confirmations"] = int(known.get("confirmations", 1)) + 1
+                    if known.get("effect") == clean_effect:
+                        known["confirmations"] = int(known.get("confirmations", 1)) + 1
+                    else:
+                        known["effect"] = clean_effect
+                        known["confirmations"] = 1
                 else:
                     keys.append({"key": key, "effect": clean_effect, "confirmations": 1})
                 entry["keys"] = keys[-MAX_KEYS_PER_SCREEN:]

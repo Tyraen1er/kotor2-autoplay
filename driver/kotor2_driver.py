@@ -122,7 +122,27 @@ MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+def _enable_dpi_awareness() -> None:
+    """Aligne Win32 (GetSystemMetrics, ClientToScreen, SetCursorPos) sur les pixels physiques comme mss."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_enable_dpi_awareness()
 
 SCANCODES: dict[str, tuple[int, bool]] = {
     "esc": (0x01, False),
@@ -293,14 +313,27 @@ def send_text(text: str, delay: float = 0.05, backend: str = "scan") -> None:
 
 
 def _move_cursor_abs(screen_x: int, screen_y: int) -> None:
-    user32.SetCursorPos(int(screen_x), int(screen_y))
-    sw = user32.GetSystemMetrics(0)
-    sh = user32.GetSystemMetrics(1)
-    ax = int(screen_x * 65535 / max(1, sw - 1))
-    ay = int(screen_y * 65535 / max(1, sh - 1))
+    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or user32.GetSystemMetrics(0)
+    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or user32.GetSystemMetrics(1)
+    sx = int(screen_x)
+    sy = int(screen_y)
+    user32.SetCursorPos(sx, sy)
+    ax = max(0, min(65535, int((sx - vx) * 65535 / max(1, vw - 1))))
+    ay = max(0, min(65535, int((sy - vy) * 65535 / max(1, vh - 1))))
     inp = INPUT(
         type=INPUT_MOUSE,
-        union=_INPUT_UNION(mi=MOUSEINPUT(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0, None)),
+        union=_INPUT_UNION(
+            mi=MOUSEINPUT(
+                ax,
+                ay,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                0,
+                None,
+            )
+        ),
     )
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
@@ -463,7 +496,7 @@ def focus_kotor2(win: dict[str, Any] | None = None) -> dict[str, Any]:
         _send_scan_key(0x38, False, True)
         time.sleep(0.05)
         win32gui.SetForegroundWindow(hwnd)
-    time.sleep(0.12)
+    time.sleep(0.20)
     if win32gui.GetForegroundWindow() != hwnd:
         raise RuntimeError("KotOR 2 n'a pas le focus. Entrée annulée.")
     return w
@@ -706,8 +739,9 @@ def screen_change(
             box = (col * cw, row * ch, min(w, (col + 1) * cw), min(h, (row + 1) * ch))
             hist = mask.crop(box).histogram()
             pct = (hist[255] / max(1, (box[2] - box[0]) * (box[3] - box[1]))) * 100.0
-            # Marge : au-dessus du bruit de fond de la cellule (x1.5) et d'un plancher de 0.5 %.
-            floor = max(CHANGE_CELL_PCT, noise_pct.get((row, col), 0.0) * 1.5 + 0.5)
+            # Marge : cellules statiques au plancher normal ; cellules animees (portrait 3D, brume) filtrees plus largement.
+            n_pct = noise_pct.get((row, col), 0.0)
+            floor = max(CHANGE_CELL_PCT, n_pct * 2.5 + 1.5) if n_pct > 0.0 else CHANGE_CELL_PCT
             if pct >= floor:
                 cells.append({"row": row, "col": col, "pct": round(pct, 2), "box": box})
     bbox: tuple[int, int, int, int] | None = None
@@ -1942,7 +1976,7 @@ def run_ui_macro(
         except Exception:
             resolved_csize = None
 
-    def menu_click(x: int, y: int) -> None:
+    def menu_click(x: int, y: int) -> dict[str, Any]:
         csize = resolved_csize
         if isinstance(csize, (list, tuple)) and len(csize) == 2:
             cw, ch = int(csize[0]), int(csize[1])
@@ -1957,13 +1991,13 @@ def run_ui_macro(
                 }.get((x, y), (round(x * 1.25), round(y * 0.9375)))
             elif [cw, ch] != [1024, 768] and cw > 0 and ch > 0:
                 x, y = round(x * cw / 1024.0), round(y * ch / 768.0)
-        do_click(x, y, backend=backend, remote_url=remote_url)
+        return do_click(x, y, backend=backend, remote_url=remote_url)
 
     if m == "new_game":
         # Bouton "Nouvelle partie" au menu principal (1024x768 : (620, 355))
-        menu_click(620, 355)
+        click_res = menu_click(620, 355)
         time.sleep(float(a.get("wait_s", 1.5)))
-        return {"ok": True, "macro": m, "game_state": read_game_state()}
+        return {"ok": True, "macro": m, "click": click_res, "game_state": read_game_state()}
 
     if m == "quicksave":
         before_mtime = _get_quicksave_mtime()

@@ -301,6 +301,7 @@ class CharacterCreationController:
                     if (
                         (still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE or action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE)
                         and sondeur_runs < MAX_SONDEUR_RUNS
+                        and ui_mode != "MAIN_MENU"
                     ):
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
@@ -316,6 +317,27 @@ class CharacterCreationController:
                         still_screen_streak = 0
                         action_repeat_count = 0
                         continue
+                    if (
+                        still_screen_streak >= 6
+                        and (sondeur_runs >= MAX_SONDEUR_RUNS or ui_mode == "MAIN_MENU")
+                    ):
+                        self._log(
+                            "stagnation_give_up",
+                            step=step_idx,
+                            ui_mode=ui_mode,
+                            still_screen_streak=still_screen_streak,
+                            sondeur_runs=sondeur_runs,
+                            action=last_action_sig,
+                        )
+                        return {
+                            "ok": False,
+                            "steps": step_idx,
+                            "status": "STUCK_UNRESOLVED",
+                            "error": f"Ecran {ui_mode} immobile apres {still_screen_streak} pas consecutifs.",
+                            "build": self.build,
+                            "game_state": last_gs,
+                            "history": history,
+                        }
                 except Exception as exc:
                     self._log("knowledge_error", step=step_idx, error=str(exc))
                 prev_img = img
@@ -354,12 +376,17 @@ class CharacterCreationController:
                 )
                 try:
                     if main_menu_shortcut_tries == 1:
-                        driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
+                        m_res = driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
+                        self._log("main_menu_shortcut_done", step=step_idx, attempt=1, result=m_res)
                         history.append("macro(new_game)")
                     else:
-                        driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
-                        time.sleep(1.2)
-                        history.append("press(enter)")
+                        # 2e essai : partie basse du bouton "Nouvelle partie" (1024x768 -> 620, 378 ; auto-scale si autre taille)
+                        sx = round(620 * client_size[0] / 1024.0)
+                        sy = round(378 * client_size[1] / 768.0)
+                        c_res = driver_mod.do_click(sx, sy, remote_url=remote_url)
+                        time.sleep(1.5)
+                        self._log("main_menu_shortcut_done", step=step_idx, attempt=2, result=c_res)
+                        history.append(f"click({sx},{sy})")
                 except Exception as exc:
                     history.append(f"macro(new_game:ERREUR:{exc})")
                     self._log("action_error", step=step_idx, action="macro", error=str(exc))
@@ -464,14 +491,15 @@ class CharacterCreationController:
 
                 t_act = time.monotonic()
                 self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)
+                act_res: Any = None
                 try:
                     if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
-                        self.driver_adapter.execute(name, args)
+                        act_res = self.driver_adapter.execute(name, args)
                     elif use_live:
                         if name == "macro":
-                            driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
+                            act_res = driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
                         elif name == "click":
-                            driver_mod.do_click(
+                            act_res = driver_mod.do_click(
                                 float(args.get("x", 512)),
                                 float(args.get("y", 384)),
                                 double=bool(args.get("double", False)),
@@ -480,14 +508,14 @@ class CharacterCreationController:
                         elif name == "press":
                             rep_cnt = min(12, max(1, int(args.get("repeat", 1))))
                             delay_s = max(0.03, min(0.5, float(args.get("delay", 0.09))))
-                            driver_mod.do_press(
+                            act_res = driver_mod.do_press(
                                 str(args.get("key", "enter")),
                                 repeat=rep_cnt,
                                 delay=delay_s,
                                 remote_url=remote_url,
                             )
                         elif name == "type_text":
-                            driver_mod.do_type_text(
+                            act_res = driver_mod.do_type_text(
                                 str(args.get("text", self.build["name"])),
                                 clear_first=bool(args.get("clear_first", True)),
                                 remote_url=remote_url,
@@ -498,7 +526,11 @@ class CharacterCreationController:
                     history[-1] = f"{name}(ERREUR: {exc})"
                     self._log("action_error", step=step_idx, action=name, error=str(exc), action_s=round(time.monotonic() - t_act, 2))
                     continue
-                self._log("action_done", step=step_idx, action=name, action_s=round(time.monotonic() - t_act, 2))
+                done_payload: dict[str, Any] = {"step": step_idx, "action": name, "action_s": round(time.monotonic() - t_act, 2)}
+                if isinstance(act_res, dict) and ("screen" in act_res or "client" in act_res):
+                    done_payload["client"] = act_res.get("client")
+                    done_payload["screen"] = act_res.get("screen")
+                self._log("action_done", **done_payload)
                 # Suivi de stagnation : meme action repetee alors que l'ecran ne bouge pas.
                 sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                 if name in ("wait", "done"):
