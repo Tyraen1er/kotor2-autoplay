@@ -5,7 +5,7 @@ title KotOR 2 Autoplay - Lanceur Rapide
 cd /d "%~dp0"
 
 echo ============================================================
-echo   KotOR 2 Autoplay (Mistral 5 Nano / Basalt + Driver v2.2)
+echo   KotOR 2 Autoplay (Mistral 5 Nano / Basalt + Driver v2.3)
 echo   Arret propre immediat a tout moment : touche F12 ou Pause
 echo ============================================================
 echo.

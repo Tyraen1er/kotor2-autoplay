@@ -67,6 +67,21 @@ def _load_tools_module(nest_name: str):
 
 
 class TestAutoplaySystem(unittest.TestCase):
+    def setUp(self) -> None:
+        from core.paths import SESSIONS_DIR
+
+        self._sessions_before = set(SESSIONS_DIR.iterdir()) if SESSIONS_DIR.is_dir() else set()
+
+    def tearDown(self) -> None:
+        import shutil
+        from core.paths import SESSIONS_DIR
+
+        if not SESSIONS_DIR.is_dir():
+            return
+        for entry in set(SESSIONS_DIR.iterdir()) - getattr(self, "_sessions_before", set()):
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+
     def test_trieste_nests_compliance(self) -> None:
         nests_dir = REPO_ROOT / "nests"
         for name in NEST_NAMES:

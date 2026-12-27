@@ -599,6 +599,8 @@ def run_player_turn(
                 )
                 dlg_res = dlg_ctrl.run()
                 action_labels.append(f"dialogue({dlg_res.get('turns', 0)}t:{dlg_res.get('status', '')})")
+                if dlg_res.get("status") == "STOPPED_BY_USER":
+                    return _stopped_report(step_idx)
                 last_gs = driver_mod.read_game_state()
                 if dlg_res.get("status") == "TERMINAL_OR_PUZZLE_DETECTED":
                     inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
@@ -667,6 +669,8 @@ def run_player_turn(
             try:
                 lu_res = LevelUpController(backend, max_steps=16, dry_run=False).run()
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
+                if lu_res.get("status") == "STOPPED_BY_USER":
+                    return _stopped_report(step_idx)
                 last_gs = driver_mod.read_game_state()
                 try:
                     img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
@@ -948,6 +952,8 @@ def run_player_turn(
                 dlg_res = dlg_ctrl.run()
                 action_history.append({"action": act_name, "args": act_args})
                 action_labels.append(f"dialogue({dlg_res.get('status', '')})")
+                if dlg_res.get("status") == "STOPPED_BY_USER":
+                    return _stopped_report(step_idx)
                 continue
 
             if act_name == "levelup":
@@ -962,6 +968,8 @@ def run_player_turn(
                 lu_res = lu_ctrl.run()
                 action_history.append({"action": act_name, "args": act_args})
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
+                if lu_res.get("status") == "STOPPED_BY_USER":
+                    return _stopped_report(step_idx)
                 continue
 
             # Action de jeu normale

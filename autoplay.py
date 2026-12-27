@@ -276,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Verifie l'environnement, Basalt, KotOR 2 et les 8 nids.")
+    p_doc = sub.add_parser("doctor", help="Verifie l'environnement, Basalt, KotOR 2 et les 9 nids.")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_run = sub.add_parser("run", help="Lance la boucle de relais sequentielle a partir de Joueur.")
