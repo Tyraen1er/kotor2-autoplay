@@ -64,6 +64,7 @@ Retourne UNIQUEMENT un objet JSON strict :
   "actions": [
     {"action": "macro", "args": {"name": "new_game"}},
     {"action": "click", "args": {"x": 512, "y": 384}},
+    {"action": "scroll", "args": {"clicks": -4, "x": 300, "y": 400}},
     {"action": "type_text", "args": {"text": "Exile", "clear_first": true}},
     {"action": "press", "args": {"key": "enter"}},
     {"action": "wait", "args": {"seconds": 1.5}},
@@ -75,9 +76,10 @@ Regles :
 2. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} apres avoir clique le champ texte.
 3. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}.
 4. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie : en jeu, ETAT MOTEUR indique ingame=true. Tant que ce n'est pas le cas, tu es encore dans la creation (choix de classe, portrait, caracteristiques, competences, dons, nom) et tu dois agir.
-5. CLAVIER D'ABORD, souris en tout dernier recours. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee (ecran des Dons : navigation horizontale uniquement). Tu peux passer `"repeat"` (1 a 12) sur `press` pour monter une valeur en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
-6. Si un ecran ne reagit pas comme prevu, ou pour verifier l'effet d'une touche, demande {"action": "probe", "args": {"key": "<touche a tester>", "goal": "<ce que tu veux accomplir>"}} : un centre de reflexion teste la touche, mesure son effet et te le donne au pas suivant.
-7. Les lignes « ECRAN CONNU » et les conclusions du SONDEUR viennent d'essais deja mesures sur cet ecran : applique-les plutot que de deviner. Ne repete pas une action qui n'a rien change.
+5. CLAVIER D'ABORD, souris quand le clavier ne suffit pas. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour monter une valeur ou descendre une liste en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
+6. Ecran des DONS : `up`/`down` parcourent les lignes de dons (colonne de gauche), `left`/`right` selectionnent les niveaux superieurs d'une meme ligne (ex. Coup critique -> Science -> Maitrise ; au niveau 1 seule la colonne 1 est debloquee). Pour parcourir vite la liste, utilise `down` avec `repeat` (3 a 5) ou `scroll`. Une fois le don cible affiche a droite, clique le bouton d'ajout en bas a droite (ou double-clique son icone) pour passer `DONS RESTANTS` a 0, puis valide `OK`. En dernier recours, si le don cible reste introuvable apres ~5 pas de recherche, clique `RECOMMANDE` puis `OK`.
+7. Si un ecran ne reagit pas comme prevu, ou pour verifier l'effet d'une touche, demande {"action": "probe", "args": {"key": "<touche a tester>", "goal": "<ce que tu veux accomplir>"}} : un centre de reflexion teste la touche, mesure son effet et te le donne au pas suivant.
+8. Les lignes « ECRAN CONNU » et les conclusions du SONDEUR viennent d'essais deja mesures sur cet ecran : applique-les plutot que de deviner. Ne repete pas une action qui n'a rien change.
 """
 
 
@@ -95,7 +97,7 @@ class CharacterCreationController:
         *,
         archetype: str = "sentinel_balanced",
         name: str = "Exile",
-        max_steps: int = 35,
+        max_steps: int = 60,
         max_probes: int = 8,
         dry_run: bool = False,
         driver_adapter: Any = None,
@@ -503,6 +505,13 @@ class CharacterCreationController:
                                 float(args.get("x", 512)),
                                 float(args.get("y", 384)),
                                 double=bool(args.get("double", False)),
+                                remote_url=remote_url,
+                            )
+                        elif name == "scroll":
+                            act_res = driver_mod.do_scroll(
+                                int(args.get("clicks", -3)),
+                                x=float(args["x"]) if "x" in args and args["x"] is not None else None,
+                                y=float(args["y"]) if "y" in args and args["y"] is not None else None,
                                 remote_url=remote_url,
                             )
                         elif name == "press":

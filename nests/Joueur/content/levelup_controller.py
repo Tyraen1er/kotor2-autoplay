@@ -51,7 +51,7 @@ Retourne UNIQUEMENT un objet JSON strict :
 Regles :
 1. Propose 1 a 3 actions precises par tour.
 2. Pour `press`, tu peux passer `"repeat": 1..12` afin de repeter une touche en un seul appel.
-3. Utilise {"action": "scroll", "args": {"clicks": -3, "x": ..., "y": ...}} pour faire defiler les listes de dons ou pouvoirs au-dela de 6 lignes.
+3. Utilise {"action": "scroll", "args": {"clicks": -3, "x": ..., "y": ...}} pour faire defiler les listes de dons ou pouvoirs au-dela de 6 lignes. Sur l'ecran des DONS, `up`/`down` changent de ligne de don et `left`/`right` selectionnent les niveaux superieurs d'un meme don (ex. Coup critique -> Science -> Maitrise) ; clique le bouton d'ajout en bas a droite (ou double-clique l'icone) puis `OK`.
 4. Si un ecran ne reagit pas comme attendu, appelle {"action": "probe", "args": {"objective": "...", "first_key": "..."}} pour laisser le Sondeur tester les touches.
 5. Des que ui_mode == HUD_INGAME apres validation, retourne immediatement {"action": "done", ...}.
 """

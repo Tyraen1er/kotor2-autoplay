@@ -310,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--name", default="Exile")
     p_new.add_argument("--backend", choices=["http", "mock", "opencode"], default="http")
     p_new.add_argument("--mock-script", default=None)
-    p_new.add_argument("--max-steps", type=int, default=35)
+    p_new.add_argument("--max-steps", type=int, default=60)
     p_new.add_argument("--dry-run", action="store_true")
     p_new.set_defaults(func=cmd_new_game)
 
