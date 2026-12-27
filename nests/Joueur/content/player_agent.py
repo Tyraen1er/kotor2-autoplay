@@ -749,9 +749,9 @@ def run_player_turn(
         if STOP_REQUEST_PATH.is_file():
             return _stopped_report(step_idx)
         grace_active = grace_steps_remaining > 0
-        # Memoire d'interface : l'ecran affiche a-t-il deja ete elucide par le Sondeur ?
-        ui_brief = _ui_knowledge_brief(img)
-        screen_known = bool(ui_brief) if img is not None else None
+        # Memoire d'interface : l'ecran affiche a-t-il deja ete elucide par le Sondeur ? (hors vue 3D HUD_INGAME)
+        ui_brief = _ui_knowledge_brief(img) if last_ui_mode != "HUD_INGAME" else ""
+        screen_known = bool(ui_brief) if (img is not None and last_ui_mode != "HUD_INGAME") else None
         stuck = detector.evaluate(
             gs=last_gs,
             screen_diff_pct=screen_diff_pct,

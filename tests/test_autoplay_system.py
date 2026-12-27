@@ -37,6 +37,8 @@ NEST_NAMES = [
     "Equipement",
     "Navigation",
     "Dialogues-Quetes",
+    "Pilote-Moteur",
+    "Observabilite-Logs",
 ]
 
 ALLOWED_NEST_ROOT = {
@@ -2407,6 +2409,66 @@ class TestAutoplaySystem(unittest.TestCase):
         ]
         sondeur_starts = [e for e in events if e.get("event") == "sondeur_start"]
         self.assertEqual(len(sondeur_starts), cg_mod.MAX_SONDEUR_RUNS)
+
+        # 3. Correctifs gameplay live (001ebo/101per) : COMBAT_CRISIS uniquement si combat=True, dismiss_popup, et pas de faux ECRAN INCONNU sur HUD_INGAME
+        stuck_mod = load_nest_module("Joueur", "content/stuck_detector.py")
+        det = stuck_mod.StuckDetector()
+        self.assertIsNone(
+            det.evaluate(
+                gs={"combat": False, "hp": 5, "max_hp": 30, "leader_valid": True},
+                screen_diff_pct=5.0,
+                action_history=[],
+                feedback_lines="",
+                combat_lines="",
+                ui_mode="HUD_INGAME",
+                error_count=0,
+            )
+        )
+        crisis = det.evaluate(
+            gs={"combat": True, "hp": 5, "max_hp": 30, "leader_valid": True},
+            screen_diff_pct=5.0,
+            action_history=[],
+            feedback_lines="",
+            combat_lines="",
+            ui_mode="HUD_INGAME",
+            error_count=0,
+        )
+        self.assertIsNotNone(crisis)
+        self.assertEqual(crisis["trigger"], "COMBAT_CRISIS")
+
+        pop_clicks: list[tuple[float, float]] = []
+        with (
+            unittest.mock.patch.object(drv, "find_kotor2_window", return_value={"width": 1024, "height": 768}),
+            unittest.mock.patch.object(drv, "do_click", side_effect=lambda x, y, **kw: pop_clicks.append((x, y)) or {"ok": True}),
+            unittest.mock.patch.object(drv.time, "sleep"),
+        ):
+            drv.run_ui_macro("dismiss_popup", args={"wait_s": 0.0})
+        self.assertEqual(pop_clicks, [(500, 573)])
+
+        solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
+        from core.handoff import HandoffReport
+
+        seen_prompts: list[str] = []
+
+        class PromptSpyBackend:
+            def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                seen_prompts.append(str(kwargs.get("user_text") or ""))
+                return {"thought": "ok", "decision": "resume_player", "directive": "Utiliser dismiss_popup."}
+
+        hud_esc = HandoffReport(
+            session_id="test_hud_no_unknown",
+            seq=1,
+            from_nest="Joueur",
+            to_nest="Resolveur",
+            incident_id="test_hud_no_unknown-inc-0001",
+            status="ESCALATE",
+            reason="Stagnation visuelle x2",
+            game_state={"module": "101PER", "hp": 38, "max_hp": 38},
+            data={"ui_mode": "HUD_INGAME", "screen_known": False},
+        )
+        solver_mod.run_solver_turn(PromptSpyBackend(), hud_esc, session_id="test_hud_no_unknown", next_seq=2, dry_run=True)
+        self.assertTrue(seen_prompts)
+        self.assertNotIn("ÉCRAN INCONNU", seen_prompts[0])
 
 
 if __name__ == "__main__":

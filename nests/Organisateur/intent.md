@@ -4,7 +4,7 @@ Orchestrer et superviser l'architecture multi-nids KotOR 2 Autoplay (Mistral loc
 
 ## Lasting features
 
-- [x] Architecture multi-nids autonome (Organisateur, Joueur, Resolveur, Sondeur, Enigmes, Regles-Jeu, Equipement, Navigation, Dialogues-Quetes) en place sur le canevas Trieste.
+- [x] Architecture multi-nids autonome (9 nids Mistral d'execution : Organisateur, Joueur, Resolveur, Sondeur, Enigmes, Regles-Jeu, Equipement, Navigation, Dialogues-Quetes) completee sur le canevas Trieste par 2 nids d'ingenierie dedies (`Pilote-Moteur` et `Observabilite-Logs`).
 - [x] Un seul agent Mistral actif a la fois (verrou exclusif `active_mistral_agent.lock` et sous-processus Python separes) avec budget RAM/VRAM Basalt plafonne.
 - [x] Passage de relais sequentiel par rapports fichiers texte Markdown (`kotor2-relay/v1`) reveillant l'agent suivant apres arret du precedent.
 - [x] Mise en arret de `Joueur` sur difficulte ou blocage avec escalade vers `Resolveur`, puis consultation a tour de role des nids specialises a contexte isole dotes de leurs outils `pykotor`.

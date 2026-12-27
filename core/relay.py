@@ -177,7 +177,7 @@ class SequentialRelayOrchestrator:
         report_paths: list[Path] = []
         final_status = "MAX_HOPS_REACHED"
 
-        max_hops = 1 if single_turn else (max(self.max_relay_hops, 500) if self.continuous else self.max_relay_hops)
+        max_hops = 1 if single_turn else (max(self.max_relay_hops, 10000) if self.continuous else self.max_relay_hops)
 
         for hop in range(1, max_hops + 1):
             if STOP_REQUEST_PATH.is_file():

@@ -2121,6 +2121,12 @@ def run_ui_macro(
         time.sleep(float(a.get("wait_s", 0.8)))
         return {"ok": True, "macro": m, "click_recommended": c1, "click_ok": c2}
 
+    if m == "dismiss_popup":
+        # Bouton "[ OK ]" blanc des notifications didacticielles HUD en jeu (1024x768 : (500, 573), sans focus clavier)
+        click_res = menu_click(500, 573)
+        time.sleep(float(a.get("wait_s", 0.35)))
+        return {"ok": True, "macro": m, "click": click_res}
+
     if m == "quicksave":
         before_mtime = _get_quicksave_mtime()
         do_press("f4", hold=0.08, backend=backend, remote_url=remote_url)

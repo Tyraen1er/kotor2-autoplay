@@ -216,10 +216,10 @@ class StuckDetector:
                     "Resolveur",
                 )
 
-        # 5. COMBAT_CRISIS (PV < 25% ou 3 rounds sans baisse PV cible ou rafale [RD/RÉS]) -> Regles-Jeu / Equipement
+        # 5. COMBAT_CRISIS (en combat actif uniquement : PV < 25% ou 3 rounds sans baisse PV cible ou rafale [RD/RÉS])
         hp = state.get("hp")
         max_hp = state.get("max_hp")
-        if hp is not None and max_hp is not None and float(max_hp) > 0 and not grace_active:
+        if state.get("combat") and hp is not None and max_hp is not None and float(max_hp) > 0 and not grace_active:
             ratio = float(hp) / float(max_hp)
             if ratio < 0.25:
                 return self._result(

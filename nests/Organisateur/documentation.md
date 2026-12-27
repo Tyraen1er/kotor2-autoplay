@@ -2,7 +2,7 @@
 
 ## 1. Architecture globale
 
-Le projet repose sur **9 nids Trieste** partageant un unique serveur d'inférence local **Basalt-Ampere v0.10.0** (`D:\Basalt\basalt-v0.10.0-ampere.2-windows-x64\bin\basalt.exe`) servant `D:\Basalt\models\Mistral-5-Nano-Preview-MXFP4.basalt` (`http://127.0.0.1:8080`, `slots=1`).
+Le projet repose sur **9 nids Mistral d'exécution** (`ALL_NESTS` dans `core/paths.py`) partageant un unique serveur d'inférence local **Basalt-Ampere v0.10.0** (`D:\Basalt\basalt-v0.10.0-ampere.2-windows-x64\bin\basalt.exe`) servant `D:\Basalt\models\Mistral-5-Nano-Preview-MXFP4.basalt` (`http://127.0.0.1:8080`, `slots=1`), complétés par **2 nids Trieste d'ingénierie** (`Pilote-Moteur` et `Observabilite-Logs`).
 
 - **Exclusion mutuelle RAM/VRAM** : un verrou fichier exclusif (`logs/runtime/active_mistral_agent.lock`, géré par `core/basalt_manager.py::SingleAgentLock` avec vérification de PID vivant) garantit qu'un seul agent Mistral tourne à tout instant. En mode production, `core/relay.py` exécute chaque nid dans un sous-processus Python court (`python -B -m core.run_nest_agent ...`) qui se termine après avoir écrit son rapport Markdown.
 - **Configuration Basalt dédiée** : [config/basalt_autoplay.json](../../config/basalt_autoplay.json) (`max-context: 32768`, `kv: "int8"`, `vision: "dynamic"`, `spec: 4`, `vram-reserve-mib: 1024` (ne pas augmenter sur cette carte de 10 Go : à `2300`, Basalt refuse de charger le modèle, `not enough device memory for the expert tier` ; à `1024` il signale ~1,2 Go de VRAM manquants pour les buffers de prompt et les lit en fenêtres de décodage, soit 45-60 s par appel — c'est une limite de la carte, pas de la configuration), `ram-reserve-mib: 2048` (valeur par défaut de Basalt ; à `4096`, la garde RAM coupait les requêtes en `HTTP 500` dès que KotOR 2 et les sous-processus prenaient ~780 MiB après le chargement du modèle), `prompt-cache: 8`, `resident-budget-gib: 33`), validée par `basalt.exe config check` et `basalt.exe doctor`.
@@ -22,6 +22,8 @@ Le projet repose sur **9 nids Trieste** partageant un unique serveur d'inférenc
 | `Equipement` | Inventaire, stats PJ, scoring loadout, plan `1024x768` | `nests/Equipement/content/tools.py` (`inspect_save_equipment_and_inventory`, `recommend_loadout`, `build_equip_macro_plan`) |
 | `Navigation` | Carte multi-modules `.rim`/`.sav`, pathfinding A\*/Dijkstra | `nests/Navigation/content/tools.py` (`rebuild_live_module_map`, `plan_route`, `diagnose_movement_block`) |
 | `Dialogues-Quetes` | Quêtes (`PARTYTABLE`/`global.jrl`), dialogues `.dlg`, captures HD | `nests/Dialogues-Quetes/content/tools.py` (`inspect_active_quests`, `search_module_dialogues`, `capture_dialogue_hd`) |
+| `Pilote-Moteur` *(ingénierie)* | Pilote Win32/DirectInput, DPI/multi-écran, `:8081`, walkmesh, `telemetry_dev` v3 | [nests/Pilote-Moteur/documentation.md](../Pilote-Moteur/documentation.md), `driver/`, `core/kotor_io.py` |
+| `Observabilite-Logs` *(ingénierie)* | Audit/rotation des sessions JSONL, santé des mémoires Mistral, tableau de bord Trieste | [nests/Observabilite-Logs/documentation.md](../Observabilite-Logs/documentation.md), [app/index.html](../Observabilite-Logs/app/index.html), `log_maintenance.py` |
 
 ## 3. Protocole de relais séquentiel (`kotor2-relay/v1`)
 

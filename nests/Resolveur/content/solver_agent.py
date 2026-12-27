@@ -234,8 +234,15 @@ def run_solver_turn(
             f"Options :\n{replies_fmt or '  (aucun choix numéroté)'}"
         )
 
-    screen_unknown = input_data.get("screen_known") is False or str(_get_field(input_report, "to_nest", "") or "") == "Sondeur"
     ui_mode = str(input_data.get("ui_mode") or "")
+    screen_unknown = (
+        not sondeur_knowledge
+        and ui_mode != "HUD_INGAME"
+        and (
+            input_data.get("screen_known") is False
+            or str(_get_field(input_report, "to_nest", "") or "") == "Sondeur"
+        )
+    )
     repeats, sondeur_tried = motif_repetition(session_id, reason, module=cur_module)
     if sondeur_knowledge:
         repeats = max(1, repeats - 1)

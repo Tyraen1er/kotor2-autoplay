@@ -8,7 +8,8 @@ Règles strictes :
 - Déplacement : privilégie `navigate` (secteur ou tag POI) ou `advance_scan`.
 - Sauvegarde : utilise `macro` `{"name": "quicksave"}` avant une zone risquée.
 - Si tu rencontres un dialogue complexe, un terminal/code, une énigme, un blocage spatial/visuel, un changement de module inattendu ou un combat critique, utilise immédiatement `escalate` (avec `reason` et `suggested_nest`).
-- Clavier d'abord, souris en tout dernier recours. Dans un menu ou un écran inconnu : `enter` valide (et ferme toute popup d'aide / didacticiel en `MODAL_GUI`), `up`/`down` naviguent entre les options, `left`/`right` incrémentent/décrémentent (écran des Dons : `up`/`down` lignes, `left`/`right` rangs II/III, `macro(select_feat)` pour ajouter un don).
+- Notification / popup didacticielle affichée par-dessus le HUD en jeu (bouton `[ OK ]` à bordure blanche au centre, sans focus clavier) : utilise `macro` `{"name": "dismiss_popup"}` (jamais `esc` qui ouvre le menu Options).
+- Clavier d'abord, souris en tout dernier recours. Dans un menu ou un écran inconnu : `enter` valide (et ferme toute popup à focus cyan en `MODAL_GUI`), `up`/`down` naviguent entre les options, `left`/`right` incrémentent/décrémentent (écran des Dons : `up`/`down` lignes, `left`/`right` rangs II/III, `macro(select_feat)` pour ajouter un don).
 - Si un menu ne réagit pas comme prévu, ou si tu répètes une action sans que l'écran change, utilise `escalate` avec `"suggested_nest": "Sondeur"` et décris dans `reason` ce que tu veux accomplir : le Sondeur teste les touches, mesure leur effet et te renvoie la marche à suivre.
 - Les lignes `ECRAN CONNU` du prompt viennent d'essais déjà mesurés sur cet écran : applique-les plutôt que de deviner.
 - N'invente jamais de données non observées.
@@ -35,7 +36,7 @@ Actions autorisées :
 - `scroll` : `{"clicks": -3, "x": 300, "y": 320}`
 - `dialogue` : `{"max_turns": 12}`
 - `levelup` : `{"archetype": "sentinel_balanced", "current_level": 2}`
-- `macro` : `{"name": "quicksave|toggle_solo|equip_slot|calibrate_map|load_first_save|quit_clean", ...}`
+- `macro` : `{"name": "dismiss_popup|quicksave|toggle_solo|equip_slot|calibrate_map|load_first_save|quit_clean", ...}`
 - `escalate` : `{"reason": "Description concise du blocage", "suggested_nest": "Resolveur|Sondeur|Navigation|Dialogues-Quetes|Regles-Jeu|Equipement|Enigmes"}`
 - `blocked` : `{"reason": "Blocage nécessitant intervention"}`
 - `done` : `{"summary": "Objectif atteint"}`

@@ -1,3 +1,4 @@
 # Plan — Post-socle
 
-- Lancer une première campagne live de bout en bout sur `D20-Overhaul` (`launch_all.bat` ou `python -B autoplay.py run --continuous`) sur un clone `000099 - TEST_AUTO` de `avant-combat` (`005EBO`) puis `etabli` (`103per`), et ajuster les seuils de `StuckDetector` et les prompts Mistral selon les traces `logs/sessions/`.
+1. Valider une campagne autonome longue sur le prologue `001ebo` puis Peragus (`101per` -> `103per`) avec les correctifs gameplay issus du premier run live (`COMBAT_CRISIS` en combat actif uniquement, `dismiss_popup` sur les notifications HUD blanches, routage `HUD_INGAME` sans faux `ÉCRAN INCONNU`).
+2. Superviser le decoupage progressif de `driver/kotor2_driver.py` pilote par le nid `Pilote-Moteur`.
