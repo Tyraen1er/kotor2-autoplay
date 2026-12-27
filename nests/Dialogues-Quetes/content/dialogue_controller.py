@@ -217,6 +217,7 @@ class DialogueController:
         use_live: bool,
         driver_mod: Any,
         remote_url: str | None,
+        allow_fast_skip: bool = True,
     ) -> tuple[dict[str, Any], str, Any, Any, Any]:
         gs: dict[str, Any] = {}
         ui_mode = "DIALOGUE_OR_CUTSCENE"
@@ -229,13 +230,17 @@ class DialogueController:
             full_img = obs.get("image")
         elif use_live:
             gs = driver_mod.read_game_state()
+            has_v3_text_or_replies = bool(gs.get("dlg_text") or gs.get("dlg_replies"))
+            can_fast_skip_voice = bool(
+                allow_fast_skip and gs.get("dlg_reply_count") == 0 and not (gs.get("dlg_replies") or [])
+            )
             has_v3_dlg = bool(
                 gs.get("fresh")
                 and gs.get("dlg_active") is True
-                and (gs.get("dlg_reply_count") is not None or gs.get("dlg_text") or gs.get("dlg_replies"))
+                and (has_v3_text_or_replies or can_fast_skip_voice)
             )
             if has_v3_dlg:
-                # telemetry_dev v3 fournit directement l'etat du dialogue/terminal -> zero capture/Vision requise !
+                # telemetry_dev v3 fournit texte/options ou avancement vocal 0-LLM -> zero capture/Vision requise
                 full_img = None
                 ui_mode = "DIALOGUE_OR_CUTSCENE"
             else:
@@ -319,6 +324,7 @@ class DialogueController:
                 use_live=use_live,
                 driver_mod=driver_mod,
                 remote_url=remote_url,
+                allow_fast_skip=fast_advance_streak < 5,
             )
             last_ui_mode = ui_mode
 

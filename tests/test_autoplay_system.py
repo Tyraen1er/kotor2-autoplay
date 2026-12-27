@@ -2292,6 +2292,65 @@ class TestAutoplaySystem(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_audit_pass5_loading_vs_chargen_dialogue_and_menu_click(self) -> None:
+        """Verifie les 3 correctifs de la passe 5 (LOADING vs CHARGEN, capture DialogueController muet, auto-scale menu_click)."""
+        from unittest import mock
+        from PIL import Image
+
+        import driver.kotor2_driver as drv
+        from core.specialist_runner import load_nest_module
+
+        # 1. detect_ui_mode : ecran lumineux mais ingame=True recent (age_s=5.0) -> LOADING, jamais CHARGEN
+        bright_art = Image.new("RGB", (1024, 768), (60, 80, 110))
+        self.assertEqual(
+            drv.detect_ui_mode({"available": True, "fresh": False, "ingame": True, "age_s": 5.0}, bright_art),
+            "LOADING",
+        )
+        # Hors jeu / tres ancien -> CHARGEN
+        self.assertEqual(
+            drv.detect_ui_mode({"available": True, "fresh": False, "ingame": False, "age_s": 120.0}, bright_art),
+            "CHARGEN",
+        )
+
+        # 2. DialogueController._observe capture full_img quand dlg_reply_count=0, dlg_text="" et allow_fast_skip=False
+        dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
+        ctrl = dlg_mod.DialogueController(backend=object(), dry_run=True)
+
+        class FakeDriver:
+            def __init__(self) -> None:
+                self.captured = 0
+
+            def read_game_state(self) -> dict[str, Any]:
+                return {"fresh": True, "dlg_active": True, "dlg_reply_count": 0, "dlg_text": "", "dlg_replies": []}
+
+            def capture_crop_hd(self, **kwargs: Any) -> Image.Image:
+                del kwargs
+                self.captured += 1
+                return bright_art
+
+            def detect_ui_mode(self, gs: dict[str, Any], img: Any) -> str:
+                del gs, img
+                return "DIALOGUE_OR_CUTSCENE"
+
+        fdrv = FakeDriver()
+        _, _, img1, _, _ = ctrl._observe(use_live=True, driver_mod=fdrv, remote_url=None, allow_fast_skip=True)
+        self.assertIsNone(img1)
+        self.assertEqual(fdrv.captured, 0)
+        _, _, img2, _, _ = ctrl._observe(use_live=True, driver_mod=fdrv, remote_url=None, allow_fast_skip=False)
+        self.assertIsNotNone(img2)
+        self.assertEqual(fdrv.captured, 1)
+
+        # 3. run_ui_macro("new_game") sans client_size auto-detecte la fenetre 1280x720 et met a l'echelle (770, 333)
+        clicks: list[tuple[float, float]] = []
+        with (
+            mock.patch.object(drv, "find_kotor2_window", return_value={"width": 1280, "height": 720}),
+            mock.patch.object(drv, "do_click", side_effect=lambda x, y, **kw: clicks.append((x, y))),
+            mock.patch.object(drv.time, "sleep"),
+            mock.patch.object(drv, "read_game_state", return_value={}),
+        ):
+            drv.run_ui_macro("new_game", args={"wait_s": 0.0})
+        self.assertEqual(clicks, [(770, 333)])
+
 
 if __name__ == "__main__":
     unittest.main()

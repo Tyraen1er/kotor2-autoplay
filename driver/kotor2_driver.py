@@ -597,6 +597,9 @@ def detect_ui_mode(gs: dict[str, Any] | None, img: Image.Image | None = None) ->
     main_menu_img = is_main_menu_image(img) if img is not None else False
 
     if gs is None or not gs.get("fresh"):
+        if gs is not None and gs.get("ingame") is True and float(gs.get("age_s") or 999.0) < 30.0:
+            # Gel temporaire de telemetrie juste apres avoir ete en jeu (ecran de chargement illustre lumineux)
+            return "LOADING"
         if img is not None:
             if main_menu_img:
                 return "MAIN_MENU"
@@ -1921,8 +1924,26 @@ def run_ui_macro(
     a = args or {}
     m = macro.strip().lower()
 
+    resolved_csize: list[int] | None = None
+    raw_csize = a.get("client_size")
+    if isinstance(raw_csize, (list, tuple)) and len(raw_csize) == 2:
+        resolved_csize = [int(raw_csize[0]), int(raw_csize[1])]
+    else:
+        try:
+            win_info: dict[str, Any] | None = None
+            if remote_url:
+                resp = requests.get(f"{remote_url.rstrip('/')}/status", timeout=2.0)
+                if resp.status_code == 200:
+                    win_info = (resp.json() or {}).get("window")
+            else:
+                win_info = find_kotor2_window()
+            if isinstance(win_info, dict) and int(win_info.get("width") or 0) > 0 and int(win_info.get("height") or 0) > 0:
+                resolved_csize = [int(win_info["width"]), int(win_info["height"])]
+        except Exception:
+            resolved_csize = None
+
     def menu_click(x: int, y: int) -> None:
-        csize = a.get("client_size")
+        csize = resolved_csize
         if isinstance(csize, (list, tuple)) and len(csize) == 2:
             cw, ch = int(csize[0]), int(csize[1])
             if [cw, ch] == [1280, 720]:

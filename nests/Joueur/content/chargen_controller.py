@@ -353,8 +353,13 @@ class CharacterCreationController:
                     client_size=client_size,
                 )
                 try:
-                    driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
-                    history.append("macro(new_game)")
+                    if main_menu_shortcut_tries == 1:
+                        driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
+                        history.append("macro(new_game)")
+                    else:
+                        driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
+                        time.sleep(1.2)
+                        history.append("press(enter)")
                 except Exception as exc:
                     history.append(f"macro(new_game:ERREUR:{exc})")
                     self._log("action_error", step=step_idx, action="macro", error=str(exc))

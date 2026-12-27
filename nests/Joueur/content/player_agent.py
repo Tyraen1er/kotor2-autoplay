@@ -446,6 +446,9 @@ def run_player_turn(
     pending_feedback_chunks: list[str] = []
     error_count = 0
     unknown_screen_escalations = 0
+    chargen_attempted = False
+    dialogue_attempted = False
+    levelup_attempted = False
     expected_module: str | None = None
     prev_img: Any = None
     last_gs: dict[str, Any] = {}
@@ -586,7 +589,14 @@ def run_player_turn(
                 pass
 
         # 1d. Pilotage direct des dialogues (DialogueController 0-LLM sur repliques vocales), chargen et montees de niveau en live
-        if use_live_driver and last_ui_mode == "CHARGEN" and not directive:
+        if (
+            use_live_driver
+            and last_ui_mode == "CHARGEN"
+            and not directive
+            and not chargen_attempted
+            and expected_module is None
+        ):
+            chargen_attempted = True
             try:
                 cg_mod = load_nest_module("Joueur", "content/chargen_controller.py")
                 cg_res = cg_mod.CharacterCreationController(backend, max_steps=35, dry_run=False).run()
@@ -602,10 +612,29 @@ def run_player_turn(
                 last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
                 if cg_res.get("ok") and last_ui_mode != "CHARGEN":
                     continue
+                if last_ui_mode == "CHARGEN":
+                    inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
+                    last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
+                    return HandoffReport(
+                        session_id=session_id,
+                        seq=next_seq,
+                        from_nest="Joueur",
+                        to_nest="Resolveur",
+                        incident_id=inc_id,
+                        status="ESCALATE",
+                        reason=f"Creation de personnage non terminee ({cg_res.get('status', 'ECHEC')}).",
+                        screenshot_path=last_shot_path,
+                        game_state=last_gs,
+                        data={
+                            **({"parent_incident_id": parent_inc} if parent_inc else {}),
+                            "ui_mode": last_ui_mode,
+                        },
+                        summary_md=f"CharacterCreationController arrete avec statut `{cg_res.get('status')}`.",
+                    )
             except Exception:
                 pass
 
-        if use_live_driver and last_ui_mode == "DIALOGUE_OR_CUTSCENE" and not directive:
+        if use_live_driver and last_ui_mode == "DIALOGUE_OR_CUTSCENE" and not directive and not dialogue_attempted:
             try:
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
                 dlg_ctrl = dlg_mod.DialogueController(
@@ -645,8 +674,9 @@ def run_player_turn(
                 last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
                 if dlg_res.get("status") in ("DIALOGUE_ENDED", "DONE") and last_ui_mode != "DIALOGUE_OR_CUTSCENE":
                     continue
+                dialogue_attempted = True
             except Exception:
-                pass
+                dialogue_attempted = True
 
         fb_low = feedback_diff.lower()
         # Memoriser automatiquement toute porte/coffre verrouille signale dans feedback_log (meme hors `navigate`)
@@ -682,9 +712,11 @@ def run_player_turn(
             use_live_driver
             and not last_gs.get("combat")
             and not directive
+            and not levelup_attempted
             and last_ui_mode == "MODAL_GUI"
             and any(k in fb_low for k in ("niveau", "level"))
         ):
+            levelup_attempted = True
             try:
                 lu_res = LevelUpController(backend, max_steps=16, dry_run=False).run()
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
