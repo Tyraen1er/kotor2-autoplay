@@ -2090,7 +2090,10 @@ def run_ui_macro(
     if m == "new_game":
         # Bouton "Nouvelle partie" au menu principal (1024x768 : (620, 355))
         click_res = menu_click(620, 355)
-        # Garer le curseur dans un coin neutre pour ne pas survoler de force la 4e silhouette sur class_select
+        wait_total = float(a.get("wait_s", 1.5))
+        # Laisser d'abord le moteur Odyssey enregistrer le clic et quitter le menu principal !
+        time.sleep(max(0.0, min(1.2, wait_total)))
+        # Garer ensuite seulement le curseur en (40, 40) pour ne pas survoler la 4e silhouette sur class_select
         try:
             if remote_url:
                 requests.post(f"{remote_url.rstrip('/')}/move", json={"x": 40, "y": 40}, timeout=2.0)
@@ -2100,7 +2103,8 @@ def run_ui_macro(
                     _move_cursor_abs(win_now["left"] + 40, win_now["top"] + 40)
         except Exception:
             pass
-        time.sleep(float(a.get("wait_s", 1.5)))
+        if wait_total > 1.2:
+            time.sleep(wait_total - 1.2)
         return {"ok": True, "macro": m, "click": click_res, "game_state": read_game_state()}
 
     if m == "select_feat":

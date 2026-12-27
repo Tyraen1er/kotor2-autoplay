@@ -46,6 +46,7 @@ Regles :
 4. N'utilise action="done" que si le dialogue est clairement termine.
 5. Reste coherent, concis et privilégie les choix qui debloquent les quetes actives.
 6. Si un choix est marque [déjà essayé], evite de le reprendre sauf s'il est indispensable pour quitter le menu.
+7. Si un dialogue propose de jouer/continuer ou de passer/ignorer le prologue ou le didacticiel, choisis TOUJOURS de JOUER/CONTINUER le prologue (ne jamais passer le prologue).
 """
 
 

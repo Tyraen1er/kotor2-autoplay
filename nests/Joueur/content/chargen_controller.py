@@ -75,7 +75,7 @@ Retourne UNIQUEMENT un objet JSON strict :
 }
 Regles :
 1. Propose 1 a 3 actions precises par tour.
-2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
+2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur `MAIN_MENU` (qui ignore Entree), sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
 3. Si une fenetre d'aide, infobulle ou avertissement bloque l'ecran, ferme-la TOUJOURS avec {"action": "press", "args": {"key": "enter"}} (jamais a la souris).
 4. MODE PERSONNAGE RAPIDE (si `creation_mode == "Rapide"` ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) :
    - Sur `mode_select`, choisis `Personnage rapide` (`press(enter)`).
@@ -199,7 +199,7 @@ class CharacterCreationController:
                 print("[CHARGEN] Attente du menu principal (passage des intros)...", flush=True)
                 # Passer les videos d'intro Aspyr jusqu'au menu principal
                 deadline = time.monotonic() + 45.0
-                while time.monotonic() < deadline:
+                while time.monotonic() < deadline and not STOP_REQUEST_PATH.is_file():
                     try:
                         img_wait = driver_mod.do_capture(grid=False, focus=True, remote_url=remote_url)
                         if driver_mod.is_main_menu_image(img_wait):
@@ -229,6 +229,7 @@ class CharacterCreationController:
         feats_fallback_used = False
         has_confirmed_play = False
         loading_waits = 0
+        intro_skips = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
             try:
@@ -390,8 +391,9 @@ class CharacterCreationController:
                 continue
             if ui_mode != "LOADING":
                 loading_waits = 0
-            if use_live and ui_mode == "DIALOGUE_OR_CUTSCENE" and has_confirmed_play:
-                self._log("intro_cutscene_skip", step=step_idx)
+            if use_live and ui_mode == "DIALOGUE_OR_CUTSCENE" and has_confirmed_play and intro_skips < 10:
+                intro_skips += 1
+                self._log("intro_cutscene_skip", step=step_idx, count=intro_skips)
                 try:
                     driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
                 except Exception:
@@ -423,9 +425,9 @@ class CharacterCreationController:
                         self._log("main_menu_shortcut_done", step=step_idx, attempt=1, result=m_res)
                         history.append("macro(new_game)")
                     else:
-                        # 2e essai : partie basse du bouton "Nouvelle partie" (1024x768 -> 620, 378 ; auto-scale si autre taille)
+                        # 2e essai : centre haut du bouton "Nouvelle partie" (1024x768 -> 620, 345 ; 390 = Charger partie)
                         sx = round(620 * client_size[0] / 1024.0)
-                        sy = round(378 * client_size[1] / 768.0)
+                        sy = round(345 * client_size[1] / 768.0)
                         c_res = driver_mod.do_click(sx, sy, remote_url=remote_url)
                         time.sleep(1.5)
                         self._log("main_menu_shortcut_done", step=step_idx, attempt=2, result=c_res)
@@ -447,8 +449,9 @@ class CharacterCreationController:
                 }
             else:
                 prompt_build = self.build
+            mouse_allowed_now = mouse_unlocked or ui_mode == "MAIN_MENU"
             prompt_parts = [
-                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee (dernier recours)' if mouse_unlocked else 'bloquee (clavier uniquement, sauf class_select)'}",
+                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee' if mouse_allowed_now else 'bloquee (clavier uniquement, sauf class_select)'}",
                 f"BUILD CIBLE :\n{json.dumps(prompt_build, ensure_ascii=False, indent=2)}",
                 f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
                 "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
@@ -617,7 +620,7 @@ class CharacterCreationController:
                         "history": history,
                     }
 
-                if use_live and name in ("click", "scroll") and not mouse_unlocked and model_step != "class_select":
+                if use_live and name in ("click", "scroll") and not mouse_unlocked and model_step != "class_select" and ui_mode != "MAIN_MENU":
                     history[-1] = f"{name}_refuse(clavier d'abord: utilise press, scan_feats, macro ou probe)"
                     self._log("mouse_refused", step=step_idx, ui_mode=ui_mode, action=name, args=args)
                     continue

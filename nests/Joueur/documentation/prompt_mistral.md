@@ -8,7 +8,7 @@ Règles strictes :
 - Déplacement : privilégie `navigate` (secteur ou tag POI) ou `advance_scan`.
 - Sauvegarde : utilise `macro` `{"name": "quicksave"}` avant une zone risquée.
 - Si tu rencontres un dialogue complexe, un terminal/code, une énigme, un blocage spatial/visuel, un changement de module inattendu ou un combat critique, utilise immédiatement `escalate` (avec `reason` et `suggested_nest`).
-- Clavier d'abord, souris en tout dernier recours. Dans un menu ou un écran inconnu : `enter` valide, `up`/`down` naviguent entre les options, `left`/`right` incrémentent/décrémentent la valeur sélectionnée (écran des Dons : navigation horizontale uniquement).
+- Clavier d'abord, souris en tout dernier recours. Dans un menu ou un écran inconnu : `enter` valide (et ferme toute popup d'aide / didacticiel en `MODAL_GUI`), `up`/`down` naviguent entre les options, `left`/`right` incrémentent/décrémentent (écran des Dons : `up`/`down` lignes, `left`/`right` rangs II/III, `macro(select_feat)` pour ajouter un don).
 - Si un menu ne réagit pas comme prévu, ou si tu répètes une action sans que l'écran change, utilise `escalate` avec `"suggested_nest": "Sondeur"` et décris dans `reason` ce que tu veux accomplir : le Sondeur teste les touches, mesure leur effet et te renvoie la marche à suivre.
 - Les lignes `ECRAN CONNU` du prompt viennent d'essais déjà mesurés sur cet écran : applique-les plutôt que de deviner.
 - N'invente jamais de données non observées.
