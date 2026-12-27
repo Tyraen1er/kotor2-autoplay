@@ -67,20 +67,38 @@ def _load_tools_module(nest_name: str):
 
 
 class TestAutoplaySystem(unittest.TestCase):
+    _RUNTIME_GUARDED = (
+        "tactics_memory.json",
+        "ui_knowledge.json",
+        "latest_report.md",
+        "relay_status.json",
+        "latest_shot.png",
+    )
+
     def setUp(self) -> None:
-        from core.paths import SESSIONS_DIR
+        from core.paths import RUNTIME_DIR, SESSIONS_DIR
 
         self._sessions_before = set(SESSIONS_DIR.iterdir()) if SESSIONS_DIR.is_dir() else set()
+        self._runtime_snapshots: dict[str, bytes | None] = {}
+        for fname in self._RUNTIME_GUARDED:
+            p = RUNTIME_DIR / fname
+            self._runtime_snapshots[fname] = p.read_bytes() if p.is_file() else None
 
     def tearDown(self) -> None:
         import shutil
-        from core.paths import SESSIONS_DIR
+        from core.paths import RUNTIME_DIR, SESSIONS_DIR
 
-        if not SESSIONS_DIR.is_dir():
-            return
-        for entry in set(SESSIONS_DIR.iterdir()) - getattr(self, "_sessions_before", set()):
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
+        if SESSIONS_DIR.is_dir():
+            for entry in set(SESSIONS_DIR.iterdir()) - getattr(self, "_sessions_before", set()):
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+        for fname, raw in getattr(self, "_runtime_snapshots", {}).items():
+            p = RUNTIME_DIR / fname
+            if raw is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw)
 
     def test_trieste_nests_compliance(self) -> None:
         nests_dir = REPO_ROOT / "nests"
@@ -2179,6 +2197,100 @@ class TestAutoplaySystem(unittest.TestCase):
         self.assertIn("enter", pressed)
         self.assertFalse(res_go["ok"])
         self.assertIn("HUD_HIDDEN", res_go["error"])
+
+    def test_audit_pass4_live_log_bugs(self) -> None:
+        """Verifie les 5 correctifs issus des journaux live (think tronque, stagnation pixels variables, F12 pendant Vision, dry_run TacticsMemory)."""
+        import shutil
+        from PIL import Image
+
+        from core.basalt_manager import extract_json_object
+        from core.paths import STOP_REQUEST_PATH, TACTICS_MEMORY_PATH
+        from core.specialist_runner import load_nest_module
+        from core.tactics_memory import TacticsMemory
+        from core.ui_knowledge import UIKnowledge
+
+        # 1. extract_json_object refuse un JSON partiel/attribut cite dans un <think> non ferme
+        with self.assertRaises(ValueError):
+            extract_json_object('<think>Le build cible est {"STR": 12, "DEX": 14, "CON": 14} et Sagesse est a 18...')
+        # Un JSON avant <think> reste accepte
+        self.assertEqual(extract_json_object('{"actions": []}<think>note')['actions'], [])
+
+        # 2. TacticsMemory ignore module='dry_run' sur le chemin runtime par defaut
+        prod_mem = TacticsMemory(path=TACTICS_MEMORY_PATH)
+        self.assertIsNone(
+            prod_mem.record_resolution(
+                module="dry_run",
+                reason="Test fictif",
+                directive="Ne pas sauvegarder",
+                specialists=["Equipement"],
+            )
+        )
+
+        # 3. Chargen : stagnation declenche Sondeur meme quand les clics varient de quelques pixels + F12 pendant appel Vision
+        chargen_mod = load_nest_module("Joueur", "content/chargen_controller.py")
+        tmp = Path(tempfile.mkdtemp(prefix="k2_pass4_"))
+        try:
+            still_img = Image.new("RGB", (1024, 768), (15, 35, 25))
+            sondeur_called = []
+
+            class VaryingClicksBackend:
+                def __init__(self) -> None:
+                    self.n = 0
+                    self.max_tokens_seen: list[int | None] = []
+
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    self.max_tokens_seen.append(kwargs.get("max_tokens"))
+                    if kwargs.get("agent_name") == "Sondeur":
+                        sondeur_called.append(True)
+                        return {"thought": "Clavier OK", "learned": [{"key": "right", "effect": "augmente"}], "next_key": None, "done": True}
+                    self.n += 1
+                    xs = (480, 478, 472, 475, 479)
+                    return {"step": "attributes", "thought": "clic", "actions": [{"action": "click", "args": {"x": xs[self.n % len(xs)], "y": 458}}]}
+
+            class StillAdapter:
+                def __init__(self) -> None:
+                    self.ui_knowledge = UIKnowledge(path=tmp / "uk.json")
+                    self.executed: list[tuple[str, dict[str, Any]]] = []
+
+                def observe(self) -> dict[str, Any]:
+                    return {"game_state": {"fresh": False, "ingame": False, "leader_valid": False}, "ui_mode": "CHARGEN", "image": still_img}
+
+                def execute(self, action: str, args: dict[str, Any]) -> None:
+                    self.executed.append((action, dict(args)))
+
+            vb = VaryingClicksBackend()
+            ad = StillAdapter()
+            chargen_mod.CharacterCreationController(backend=vb, max_steps=5, driver_adapter=ad).run()
+            self.assertEqual(len(sondeur_called), 1, "Sondeur devait se declencher malgre les variations de pixels")
+            self.assertEqual(vb.max_tokens_seen[0], 1024)
+
+            # F12 declenche pendant l'appel Vision -> STOPPED_BY_USER, zero action executee
+            STOP_REQUEST_PATH.unlink(missing_ok=True)
+            exec_after_stop: list[str] = []
+
+            class StopDuringVisionBackend:
+                def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                    del kwargs
+                    STOP_REQUEST_PATH.write_text("hotkey:F12\n", encoding="utf-8")
+                    return {"step": "attributes", "actions": [{"action": "click", "args": {"x": 480, "y": 458}}]}
+
+            class StopAdapter(StillAdapter):
+                def execute(self, action: str, args: dict[str, Any]) -> None:
+                    del args
+                    exec_after_stop.append(action)
+
+            try:
+                res_stop = chargen_mod.CharacterCreationController(
+                    backend=StopDuringVisionBackend(),
+                    max_steps=3,
+                    driver_adapter=StopAdapter(),
+                ).run()
+                self.assertEqual(res_stop["status"], "STOPPED_BY_USER")
+                self.assertEqual(exec_after_stop, [])
+            finally:
+                STOP_REQUEST_PATH.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

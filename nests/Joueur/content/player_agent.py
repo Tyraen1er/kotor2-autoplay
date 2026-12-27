@@ -585,7 +585,26 @@ def run_player_turn(
             except Exception:
                 pass
 
-        # 1d. Pilotage direct des dialogues (DialogueController 0-LLM sur repliques vocales) et montees de niveau en live
+        # 1d. Pilotage direct des dialogues (DialogueController 0-LLM sur repliques vocales), chargen et montees de niveau en live
+        if use_live_driver and last_ui_mode == "CHARGEN" and not directive:
+            try:
+                cg_mod = load_nest_module("Joueur", "content/chargen_controller.py")
+                cg_res = cg_mod.CharacterCreationController(backend, max_steps=35, dry_run=False).run()
+                action_labels.append(f"chargen({cg_res.get('status', '')})")
+                if cg_res.get("status") == "STOPPED_BY_USER":
+                    return _stopped_report(step_idx)
+                last_gs = driver_mod.read_game_state()
+                try:
+                    img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+                    prev_img = img
+                except Exception:
+                    img = None
+                last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+                if cg_res.get("ok") and last_ui_mode != "CHARGEN":
+                    continue
+            except Exception:
+                pass
+
         if use_live_driver and last_ui_mode == "DIALOGUE_OR_CUTSCENE" and not directive:
             try:
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")

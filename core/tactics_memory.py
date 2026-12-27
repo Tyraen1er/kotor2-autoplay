@@ -97,6 +97,9 @@ class TacticsMemory:
         if not clean_dir or not clean_reason:
             return None
         mod_low = (module or "global").strip().lower() or "global"
+        # Ne jamais polluer la memoire tactique de production avec des sessions dry_run
+        if mod_low == "dry_run" and self.path.resolve() == Path(TACTICS_MEMORY_PATH).resolve():
+            return None
         tokens = _extract_tokens(clean_reason)
         sig = f"{mod_low}::{'_'.join(sorted(tokens[:8]))}"
 

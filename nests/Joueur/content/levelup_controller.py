@@ -103,6 +103,8 @@ class LevelUpController:
             "image_b64": image_b64,
             "agent_name": "Joueur",
         }
+        if "max_tokens" in params or accepts_kw:
+            kwargs["max_tokens"] = 1024
         if mime and ("image_mime" in params or accepts_kw):
             kwargs["image_mime"] = mime
         res = self.backend.chat_json(**kwargs)
@@ -125,6 +127,7 @@ class LevelUpController:
         prev_img: Any = None
         last_action_sig = ""
         action_repeat_count = 0
+        still_screen_streak = 0
         backend_errors = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
@@ -209,20 +212,27 @@ class LevelUpController:
                 try:
                     entry, _dist = ui_knowledge.match(img)
                     known_text = UIKnowledge.format_for_prompt(entry)
-                    if not _screen_still(prev_img, img):
+                    if prev_img is not None and _screen_still(prev_img, img):
+                        still_screen_streak += 1
+                    else:
+                        still_screen_streak = 0
                         action_repeat_count = 0
                         if prev_img is not None:
                             sondeur_notes.clear()
-                    elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
+                    if (
+                        (still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE or action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE)
+                        and sondeur_runs < MAX_SONDEUR_RUNS
+                    ):
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
                                 str(entry["id"]),
-                                reason=f"levelup_stagnation:{last_action_sig}",
+                                reason=f"levelup_stagnation:{last_action_sig or 'screen_still'}",
                             )
                         _run_sondeur(
                             "Comprendre l'ecran de montee de niveau affiche et comment valider les choix.",
                             step_idx=step_idx,
                         )
+                        still_screen_streak = 0
                         action_repeat_count = 0
                         continue
                 except Exception:
@@ -265,7 +275,16 @@ class LevelUpController:
             if not isinstance(actions, list):
                 actions = []
 
-            for act in actions[:3]:
+            for act in actions[:6]:
+                if STOP_REQUEST_PATH.is_file():
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "STOPPED_BY_USER",
+                        "plan": self.plan,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
                 if not isinstance(act, dict):
                     continue
                 name = str(act.get("action") or "").strip().lower()

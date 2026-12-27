@@ -281,11 +281,14 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
     cleaned = _THINK_BLOCK_RE.sub("", text).strip()
     if "<think>" in cleaned.lower():
-        # Handle unclosed <think> tag if model truncated before </think>
+        # Unclosed <think> tag (model truncated before </think>): only trust JSON BEFORE <think>.
+        # Never extract random JSON snippets (e.g. {"STR": 12, ...}) quoted inside an unclosed <think> block!
         idx = cleaned.lower().find("<think>")
         before = cleaned[:idx].strip()
-        after = cleaned[idx + len("<think>") :].strip()
-        cleaned = before if "{" in before else after
+        if "{" in before:
+            cleaned = before
+        else:
+            raise ValueError("Truncated inside unclosed <think> block before final JSON output.")
 
     candidates: list[str] = []
     for match in _FENCE_RE.finditer(cleaned):

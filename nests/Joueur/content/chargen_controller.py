@@ -120,6 +120,8 @@ class CharacterCreationController:
             "image_b64": image_b64,
             "agent_name": "Joueur",
         }
+        if "max_tokens" in params or accepts_kw:
+            kwargs["max_tokens"] = 1024
         if mime and ("image_mime" in params or accepts_kw):
             kwargs["image_mime"] = mime
         res = self.backend.chat_json(**kwargs)
@@ -205,6 +207,7 @@ class CharacterCreationController:
         prev_img: Any = None
         last_action_sig = ""
         action_repeat_count = 0
+        still_screen_streak = 0
         main_menu_shortcut_tries = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
@@ -287,23 +290,30 @@ class CharacterCreationController:
                 try:
                     entry, _dist = ui_knowledge.match(img)
                     known_text = UIKnowledge.format_for_prompt(entry)
-                    # Stagnation : la meme action repetee sans que l'ecran bouge -> on demande au Sondeur.
-                    if not _screen_still(prev_img, img):
+                    # Stagnation : 3 pas consecutifs avec ecran immobile (meme si les clics varient de qq pixels) -> Sondeur.
+                    if prev_img is not None and _screen_still(prev_img, img):
+                        still_screen_streak += 1
+                    else:
+                        still_screen_streak = 0
                         action_repeat_count = 0
                         if prev_img is not None:
                             sondeur_notes.clear()
-                    elif action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE and sondeur_runs < MAX_SONDEUR_RUNS:
+                    if (
+                        (still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE or action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE)
+                        and sondeur_runs < MAX_SONDEUR_RUNS
+                    ):
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
                                 str(entry["id"]),
-                                reason=f"chargen_stagnation:{last_action_sig}",
+                                reason=f"chargen_stagnation:{last_action_sig or 'screen_still'}",
                             )
-                        self._log("stagnation", step=step_idx, action=last_action_sig, count=action_repeat_count)
+                        self._log("stagnation", step=step_idx, action=last_action_sig, count=max(still_screen_streak, action_repeat_count))
                         _run_sondeur(
                             "Comprendre l'ecran de creation affiche (etapes visees : attributs "
                             f"{json.dumps(self.build.get('attributes') or {}, ensure_ascii=False)}, competences, don, nom).",
                             step_idx=step_idx,
                         )
+                        still_screen_streak = 0
                         action_repeat_count = 0
                         continue
                 except Exception as exc:
@@ -403,7 +413,17 @@ class CharacterCreationController:
                 flush=True,
             )
 
-            for act in actions[:3]:
+            for act in actions[:6]:
+                if STOP_REQUEST_PATH.is_file():
+                    self._log("stop", step=step_idx)
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "STOPPED_BY_USER",
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
                 if not isinstance(act, dict):
                     continue
                 name = str(act.get("action") or "").strip().lower()
