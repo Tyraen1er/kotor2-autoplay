@@ -220,7 +220,9 @@ def explore_screen(
                 after_img = res.get("after_image") or probe_driver.capture()
                 if after_img is not None:
                     after_sig = screen_signature(after_img)
-                    if signature_distance(entry.get("sig"), after_sig) > knowledge.threshold:
+                    # Hysteresis : evite les faux changements d'ecran lors d'une simple rotation d'apercu 3D.
+                    switch_threshold = max(knowledge.threshold * 2.5, 11.0)
+                    if signature_distance(entry.get("sig"), after_sig) > switch_threshold:
                         prev_id = entry["id"]
                         knowledge.learn(prev_id, key=key_to_test, effect="fait basculer vers un autre ecran")
                         new_entry, new_created = knowledge.ensure_screen(after_img)

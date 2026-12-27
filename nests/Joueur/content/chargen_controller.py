@@ -35,8 +35,9 @@ MAX_BACKEND_ERRORS = 3
 # Stagnation : meme action repetee N fois alors que l'ecran n'a pas bouge (diff central < seuil) -> Sondeur.
 ACTION_REPEAT_BEFORE_PROBE = 3
 SCREEN_STILL_PCT = 1.25
-MAX_SONDEUR_RUNS = 2
+MAX_SONDEUR_RUNS = 4
 MAX_MAIN_MENU_SHORTCUTS = 2
+MAX_STEPS_PER_STAGE = 18
 
 
 def is_in_game(gs: dict[str, Any]) -> bool:
@@ -62,24 +63,30 @@ Retourne UNIQUEMENT un objet JSON strict :
   "step": "main_menu|class_select|mode_select|portrait|attributes|skills|feats|name|confirm|prologue_choice|ingame",
   "thought": "raisonnement court",
   "actions": [
-    {"action": "macro", "args": {"name": "new_game"}},
-    {"action": "click", "args": {"x": 512, "y": 384}},
-    {"action": "scroll", "args": {"clicks": -4, "x": 300, "y": 400}},
+    {"action": "press", "args": {"key": "down", "repeat": 1}},
+    {"action": "scan_feats", "args": {"count": 12, "direction": "down"}},
+    {"action": "macro", "args": {"name": "select_feat"}},
+    {"action": "macro", "args": {"name": "recommended_feat"}},
     {"action": "type_text", "args": {"text": "Exile", "clear_first": true}},
-    {"action": "press", "args": {"key": "enter"}},
-    {"action": "wait", "args": {"seconds": 1.5}},
+    {"action": "probe", "args": {"key": "enter", "goal": "comprendre cet ecran"}},
+    {"action": "wait", "args": {"seconds": 1.0}},
     {"action": "done", "args": {"summary": "Personnage cree et partie lancee"}}
   ]
 }
 Regles :
 1. Propose 1 a 3 actions precises par tour.
-2. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} apres avoir clique le champ texte.
-3. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}.
-4. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie : en jeu, ETAT MOTEUR indique ingame=true. Tant que ce n'est pas le cas, tu es encore dans la creation (choix de classe, portrait, caracteristiques, competences, dons, nom) et tu dois agir.
-5. CLAVIER D'ABORD, souris quand le clavier ne suffit pas. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour monter une valeur ou descendre une liste en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
-6. Ecran des DONS : `up`/`down` parcourent les lignes de dons (colonne de gauche), `left`/`right` selectionnent les niveaux superieurs d'une meme ligne (ex. Coup critique -> Science -> Maitrise ; au niveau 1 seule la colonne 1 est debloquee). Pour parcourir vite la liste, utilise `down` avec `repeat` (3 a 5) ou `scroll`. Une fois le don cible affiche a droite, clique le bouton d'ajout en bas a droite (ou double-clique son icone) pour passer `DONS RESTANTS` a 0, puis valide `OK`. En dernier recours, si le don cible reste introuvable apres ~5 pas de recherche, clique `RECOMMANDE` puis `OK`.
-7. Si un ecran ne reagit pas comme prevu, ou pour verifier l'effet d'une touche, demande {"action": "probe", "args": {"key": "<touche a tester>", "goal": "<ce que tu veux accomplir>"}} : un centre de reflexion teste la touche, mesure son effet et te le donne au pas suivant.
-8. Les lignes « ECRAN CONNU » et les conclusions du SONDEUR viennent d'essais deja mesures sur cet ecran : applique-les plutot que de deviner. Ne repete pas une action qui n'a rien change.
+2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
+3. Si une fenetre d'aide, infobulle ou avertissement bloque l'ecran, ferme-la TOUJOURS avec {"action": "press", "args": {"key": "enter"}} (jamais a la souris).
+4. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
+5. Ecran des DONS (IMPORTANT) :
+   - Utilise D'ABORD {"action": "scan_feats", "args": {"count": 12, "direction": "down"}} pour lire 12 dons d'un coup sur une seule planche-contact ! Chaque ligne indique `#i (up K)` = le nombre exact d'appuis `up` pour revenir sur ce don.
+   - `up`/`down` parcourent les lignes de dons (colonne 1). `right` ne valide PAS un don : il deplace le curseur en colonne 2 (rang II, niveau 4+ indisponible au niveau 1). Reste en colonne 1 (utilise `left` si tu es sur un rang II/III).
+   - NE PRESSE JAMAIS `enter` pour ajouter un don : sur l'ecran Dons, `enter` clique `OK` et ouvre un avertissement si `DONS RESTANTS > 0` ! Pour ajouter le don affiche a droite, utilise {"action": "macro", "args": {"name": "select_feat"}} ; puis SEULEMENT quand `DONS RESTANTS = 0`, valide avec {"action": "press", "args": {"key": "enter"}}.
+   - Si le don cible reste introuvable apres 2 balayages `scan_feats`, utilise {"action": "macro", "args": {"name": "recommended_feat"}} pour choisir un don valide et continuer.
+6. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} puis `press(enter)`.
+7. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie.
+8. Si un ecran ne reagit pas au clavier, appelle {"action": "probe", "args": {"key": "<touche>", "goal": "<objectif>"}} pour laisser le Sondeur explorer l'ecran (budget limite).
+9. Applique en priorite les lignes « ECRAN CONNU » et les conclusions du SONDEUR. Ne repete pas une action sans effet.
 """
 
 
@@ -97,7 +104,7 @@ class CharacterCreationController:
         *,
         archetype: str = "sentinel_balanced",
         name: str = "Exile",
-        max_steps: int = 60,
+        max_steps: int = 0,
         max_probes: int = 8,
         dry_run: bool = False,
         driver_adapter: Any = None,
@@ -211,6 +218,12 @@ class CharacterCreationController:
         action_repeat_count = 0
         still_screen_streak = 0
         main_menu_shortcut_tries = 0
+        mouse_unlocked = False
+        pending_contact_sheet: Any = None
+        pending_scan_note: str = ""
+        last_model_step: str = ""
+        stage_streak = 0
+        feats_fallback_used = False
 
         def _screen_still(before: Any, after: Any) -> bool:
             try:
@@ -243,6 +256,8 @@ class CharacterCreationController:
                 self._log("sondeur_error", step=step_idx, error=str(exc))
                 return
             sondeur_runs += 1
+            # Souris debloquee en dernier recours uniquement sur l'ecran courant apres passage du Sondeur.
+            mouse_unlocked = True
             self._log(
                 "sondeur_end",
                 step=step_idx,
@@ -258,7 +273,9 @@ class CharacterCreationController:
                 sondeur_notes.append(gained)
             prev_img = None
 
-        for step_idx in range(1, self.max_steps + 1):
+        step_idx = 0
+        while self.max_steps <= 0 or step_idx < self.max_steps:
+            step_idx += 1
             if STOP_REQUEST_PATH.is_file():
                 self._log("stop", step=step_idx)
                 return {
@@ -292,7 +309,7 @@ class CharacterCreationController:
                 try:
                     entry, _dist = ui_knowledge.match(img)
                     known_text = UIKnowledge.format_for_prompt(entry)
-                    # Stagnation : 3 pas consecutifs avec ecran immobile (meme si les clics varient de qq pixels) -> Sondeur.
+                    # Stagnation : 3 pas consecutifs avec ecran immobile -> Sondeur (jamais sur un ecran qui progresse).
                     if prev_img is not None and _screen_still(prev_img, img):
                         still_screen_streak += 1
                     else:
@@ -300,8 +317,9 @@ class CharacterCreationController:
                         action_repeat_count = 0
                         if prev_img is not None:
                             sondeur_notes.clear()
+                            mouse_unlocked = False
                     if (
-                        (still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE or action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE)
+                        still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE
                         and sondeur_runs < MAX_SONDEUR_RUNS
                         and ui_mode != "MAIN_MENU"
                     ):
@@ -397,8 +415,9 @@ class CharacterCreationController:
                 main_menu_shortcut_tries += 1
                 self._log("main_menu_shortcut_exhausted", step=step_idx, attempts=MAX_MAIN_MENU_SHORTCUTS)
 
+            step_label = f"{step_idx}/{self.max_steps}" if self.max_steps > 0 else f"{step_idx}"
             prompt_parts = [
-                f"PAS CREATION : {step_idx}/{self.max_steps} | UI_MODE={ui_mode}",
+                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee (dernier recours)' if mouse_unlocked else 'bloquee (clavier uniquement)'}",
                 f"BUILD CIBLE :\n{json.dumps(self.build, ensure_ascii=False, indent=2)}",
                 f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
                 "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
@@ -407,11 +426,23 @@ class CharacterCreationController:
                 prompt_parts.append(f"ECRAN CONNU (effets de touches deja mesures sur cet ecran) :\n{known_text}")
             if sondeur_notes:
                 prompt_parts.append("RAPPORT DU SONDEUR (test empirique sur l'ecran courant) :\n" + sondeur_notes[-1])
+            image_for_llm = img
+            if pending_contact_sheet is not None:
+                image_for_llm = pending_contact_sheet
+                prompt_parts.append(
+                    "PLANCHE-CONTACT DU BALAYAGE DES DONS (image ci-jointe) :\n"
+                    + pending_scan_note
+                    + "\nLis les titres sur la planche : si le don cible y figure a la ligne `#i (up K)`, "
+                    "renvoie `press(up, repeat=K)` suivi de `macro(select_feat)` (jamais `press(right)` ni `enter` avant que DONS RESTANTS soit 0). "
+                    "S'il n'y figure pas, relance `scan_feats` ou utilise `macro(recommended_feat)`."
+                )
+                pending_contact_sheet = None
+                pending_scan_note = ""
             prompt_parts.append("Retourne uniquement le JSON strict attendu.")
             user_prompt = "\n\n".join(prompt_parts)
             t_call = time.monotonic()
             try:
-                decision = self._call_backend(user_prompt, image=img)
+                decision = self._call_backend(user_prompt, image=image_for_llm)
             except Exception as exc:
                 # Ex. HTTP 500 de Basalt (garde RAM franchie) : on journalise, on reessaie, sans faire planter la creation.
                 backend_errors += 1
@@ -447,6 +478,34 @@ class CharacterCreationController:
                 flush=True,
             )
 
+            model_step = str(decision.get("step") or "").strip().lower()
+            if model_step and model_step == last_model_step:
+                stage_streak += 1
+            else:
+                last_model_step = model_step
+                stage_streak = 1 if model_step else 0
+            if model_step and stage_streak >= MAX_STEPS_PER_STAGE:
+                if model_step == "feats" and use_live and not feats_fallback_used:
+                    feats_fallback_used = True
+                    stage_streak = 0
+                    self._log("feats_auto_recommended", step=step_idx, reason="stage_streak_limit")
+                    try:
+                        driver_mod.run_ui_macro("recommended_feat", remote_url=remote_url)
+                        history.append("macro(recommended_feat:auto)")
+                    except Exception as exc:
+                        self._log("action_error", step=step_idx, action="macro", error=str(exc))
+                    continue
+                self._log("stage_stuck_give_up", step=step_idx, model_step=model_step, stage_streak=stage_streak)
+                return {
+                    "ok": False,
+                    "steps": step_idx,
+                    "status": "STAGE_STUCK",
+                    "error": f"Etape {model_step!r} bloquee apres {stage_streak} pas consecutifs.",
+                    "build": self.build,
+                    "game_state": last_gs,
+                    "history": history,
+                }
+
             for act in actions[:6]:
                 if STOP_REQUEST_PATH.is_file():
                     self._log("stop", step=step_idx)
@@ -465,13 +524,50 @@ class CharacterCreationController:
                 history.append(f"{name}({args.get('name') or args.get('text') or args.get('key') or ''})")
 
                 if name == "probe":
-                    # Demande explicite au centre de reflexion : tester une touche et en conclure l'effet.
+                    # Demande explicite au centre de reflexion : bornee par MAX_SONDEUR_RUNS comme la stagnation auto.
+                    if sondeur_runs >= MAX_SONDEUR_RUNS:
+                        history[-1] = "probe_refuse(budget Sondeur epuise)"
+                        self._log("sondeur_budget_exhausted", step=step_idx, sondeur_runs=sondeur_runs)
+                        continue
                     _run_sondeur(
                         str(args.get("goal") or args.get("objective") or "Comprendre l'ecran de creation affiche et comment agir dessus au clavier."),
                         first_key=str(args.get("key") or args.get("first_key") or ""),
                         step_idx=step_idx,
                     )
                     self._log("action_done", step=step_idx, action=name)
+                    break
+
+                if name == "scan_feats":
+                    # Balayage clavier rapide (sans LLM par ligne) produisant une planche-contact pour le pas suivant.
+                    t_scan = time.monotonic()
+                    self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)
+                    try:
+                        if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
+                            scan_res = self.driver_adapter.execute(name, args)
+                        elif use_live:
+                            scan_res = driver_mod.scan_list_titles(
+                                count=int(args.get("count", 12)),
+                                step_key=str(args.get("direction") or args.get("key") or "down"),
+                                remote_url=remote_url,
+                            )
+                        else:
+                            scan_res = {"ok": True, "scanned": 0, "step_key": "down", "contact_sheet": None}
+                        if isinstance(scan_res, dict) and scan_res.get("contact_sheet") is not None:
+                            pending_contact_sheet = scan_res["contact_sheet"]
+                            pending_scan_note = (
+                                f"{scan_res.get('scanned', 0)} dons balayes (direction={scan_res.get('step_key', 'down')})."
+                            )
+                            prev_img = scan_res.get("last_image") or prev_img
+                        self._log(
+                            "action_done",
+                            step=step_idx,
+                            action=name,
+                            scanned=(scan_res or {}).get("scanned") if isinstance(scan_res, dict) else None,
+                            action_s=round(time.monotonic() - t_scan, 2),
+                        )
+                    except Exception as exc:
+                        history[-1] = f"{name}(ERREUR: {exc})"
+                        self._log("action_error", step=step_idx, action=name, error=str(exc), action_s=round(time.monotonic() - t_scan, 2))
                     break
 
                 if name == "done":
@@ -490,6 +586,11 @@ class CharacterCreationController:
                         "game_state": last_gs,
                         "history": history,
                     }
+
+                if use_live and name in ("click", "scroll") and not mouse_unlocked and model_step != "class_select":
+                    history[-1] = f"{name}_refuse(clavier d'abord: utilise press, scan_feats, macro ou probe)"
+                    self._log("mouse_refused", step=step_idx, ui_mode=ui_mode, action=name, args=args)
+                    continue
 
                 t_act = time.monotonic()
                 self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)

@@ -520,16 +520,24 @@ def plan_character_creation_build(
     preset = _CHARGEN_ARCHETYPES[key]
 
     detected = detect_active_ruleset() if ruleset == "auto" else {"ruleset": ruleset}
+    active_ruleset = str(detected.get("ruleset", "unknown"))
     attrs = dict(preset["attributes"])
     point_buy_total = sum(_kotor2_point_buy_cost(v) for v in attrs.values())
 
     safe_name = "".join(ch for ch in str(name or "Exile") if ch.isalnum() or ch in (" ", "-")).strip()[:18] or "Exile"
 
+    starting_feat = str(preset["starting_feat"])
+    if active_ruleset == "D20_Overhaul":
+        starting_feat = {
+            "Duel": "Duel I",
+            "Combat a deux armes": "Ambidextrie I",
+        }.get(starting_feat, starting_feat)
+
     classes_info = query_game_2da("classes", search="jedi", limit=10)
     return {
         "ok": point_buy_total == 30,
         "archetype": key,
-        "ruleset": detected.get("ruleset", "unknown"),
+        "ruleset": active_ruleset,
         "name": safe_name,
         "gender": preset["gender"],
         "class_fr": preset["class_fr"],
@@ -539,10 +547,10 @@ def plan_character_creation_build(
         "point_buy_total": point_buy_total,
         "point_buy_expected": 30,
         "skills_priority": list(preset["skills_priority"]),
-        "starting_feat": preset["starting_feat"],
+        "starting_feat": starting_feat,
         "skip_prologue": False,
         "rationale": preset["rationale"],
-        "classes_2da_matches": classes_info.get("count", 0) if classes_info.get("ok") else 0,
+        "classes_2da_matches": classes_info.get("total_matches", 0) if classes_info.get("ok") else 0,
     }
 
 
@@ -577,21 +585,26 @@ def plan_levelup_choices(
     preset = _CHARGEN_ARCHETYPES[key]
     level = max(1, int(current_level))
     detected = detect_active_ruleset() if ruleset == "auto" else {"ruleset": ruleset}
+    active_ruleset = str(detected.get("ruleset", "unknown"))
 
     attribute_point_due = (level % 4 == 0)
     priority_attribute = _LEVELUP_PRIORITY_ATTRIBUTE[key]
+    feats_priority = list(_LEVELUP_FEATS[key])
+    if active_ruleset == "D20_Overhaul":
+        d20_map = {"Duel": "Duel I", "Combat a deux armes": "Ambidextrie I"}
+        feats_priority = [d20_map.get(f, f) for f in feats_priority if f != "Finesse"]
 
     return {
         "ok": True,
         "archetype": key,
-        "ruleset": detected.get("ruleset", "unknown"),
+        "ruleset": active_ruleset,
         "current_level": level,
         "class_fr": preset["class_fr"],
         "class_en": preset["class_en"],
         "attribute_point_due": attribute_point_due,
         "priority_attribute": priority_attribute,
         "skills_priority": list(preset["skills_priority"]),
-        "feats_priority": list(_LEVELUP_FEATS[key]),
+        "feats_priority": feats_priority,
         "powers_priority": list(_LEVELUP_POWERS[key]),
     }
 

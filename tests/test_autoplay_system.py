@@ -2351,6 +2351,63 @@ class TestAutoplaySystem(unittest.TestCase):
             drv.run_ui_macro("new_game", args={"wait_s": 0.0})
         self.assertEqual(clicks, [(770, 333)])
 
+    def test_feats_scan_contact_sheet_and_stage_guard(self) -> None:
+        """Verifie la planche-contact scan_feats, le cap probe volontaire et le coupe-circuit STAGE_STUCK."""
+        from PIL import Image
+
+        from core.specialist_runner import load_nest_module
+        import kotor2_driver as drv
+
+        # 1. Planche-contact : assemble N bandeaux de titre en une seule image PIL lisible
+        crops = [Image.new("RGB", (393, 52), (10 + i * 15, 40, 30)) for i in range(6)]
+        sheet = drv.build_list_contact_sheet(crops, step_key="down")
+        self.assertGreater(sheet.width, 450)
+        self.assertGreater(sheet.height, 300)
+
+        # 2. Chargen : probe volontaire borne par MAX_SONDEUR_RUNS + coupe-circuit STAGE_STUCK apres MAX_STEPS_PER_STAGE
+        cg_mod = load_nest_module("Joueur", "content/chargen_controller.py")
+
+        class LoopingFeatsBackend:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def chat_json(self, **kwargs: Any) -> dict[str, Any]:
+                self.calls += 1
+                if kwargs.get("agent_name") == "Sondeur":
+                    return {"thought": "ok", "learned": [], "next_key": "", "done": True}
+                # Alterne scan_feats (pas 1) puis probe (tous les pas suivants) sur le meme stage "feats"
+                if self.calls == 1:
+                    return {"step": "feats", "thought": "scan", "actions": [{"action": "scan_feats", "args": {"count": 4}}]}
+                return {"step": "feats", "thought": "loop", "actions": [{"action": "probe", "args": {"key": "down", "goal": "test"}}]}
+
+        class FakeAdapter:
+            def __init__(self) -> None:
+                self.scanned = 0
+
+            def observe(self) -> dict[str, Any]:
+                return {"game_state": {"fresh": False, "ingame": False}, "ui_mode": "CHARGEN", "image": None}
+
+            def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                if name == "scan_feats":
+                    self.scanned += 1
+                    return {"ok": True, "scanned": 4, "step_key": "down", "contact_sheet": sheet}
+                return {"ok": True}
+
+        adapter = FakeAdapter()
+        ctrl = cg_mod.CharacterCreationController(LoopingFeatsBackend(), max_steps=0, driver_adapter=adapter)
+        res = ctrl.run()
+        self.assertEqual(res.get("status"), "STAGE_STUCK")
+        self.assertEqual(adapter.scanned, 1)
+        self.assertEqual(res.get("steps"), cg_mod.MAX_STEPS_PER_STAGE)
+        # Le Sondeur ne doit jamais depasser MAX_SONDEUR_RUNS meme sur probe volontaire
+        events = [
+            json.loads(ln)
+            for ln in (ctrl.session_dir / cg_mod.CHARGEN_JOURNAL_NAME).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        sondeur_starts = [e for e in events if e.get("event") == "sondeur_start"]
+        self.assertEqual(len(sondeur_starts), cg_mod.MAX_SONDEUR_RUNS)
+
 
 if __name__ == "__main__":
     unittest.main()

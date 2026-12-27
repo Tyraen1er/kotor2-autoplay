@@ -297,8 +297,10 @@ def extract_json_object(text: str) -> dict[str, Any]:
             candidates.append(block)
     candidates.append(cleaned)
 
+    _PREFERRED_KEYS = ("actions", "action", "decision", "done", "next_key", "call_tool", "answer")
     decoder = json.JSONDecoder()
     for candidate in candidates:
+        found: list[dict[str, Any]] = []
         pos = 0
         length = len(candidate)
         while pos < length:
@@ -306,12 +308,19 @@ def extract_json_object(text: str) -> dict[str, Any]:
             if start == -1:
                 break
             try:
-                obj, _end = decoder.raw_decode(candidate, start)
+                obj, end = decoder.raw_decode(candidate, start)
                 if isinstance(obj, dict):
-                    return obj
+                    found.append(obj)
+                    pos = end
+                    continue
             except json.JSONDecodeError:
                 pass
             pos = start + 1
+        if found:
+            for obj in reversed(found):
+                if any(k in obj for k in _PREFERRED_KEYS):
+                    return obj
+            return found[-1]
 
     preview = cleaned[:300].replace("\n", " ")
     raise ValueError(f"No valid JSON object found in LLM output: {preview!r}")

@@ -43,6 +43,9 @@ Retourne UNIQUEMENT un objet JSON strict :
     {"action": "click", "args": {"x": 512, "y": 384}},
     {"action": "scroll", "args": {"clicks": -3, "x": 300, "y": 320}},
     {"action": "press", "args": {"key": "enter", "repeat": 1}},
+    {"action": "scan_feats", "args": {"count": 12, "direction": "down"}},
+    {"action": "macro", "args": {"name": "select_feat"}},
+    {"action": "macro", "args": {"name": "recommended_feat"}},
     {"action": "probe", "args": {"objective": "comment interagir avec cet ecran de montee de niveau", "first_key": "tab"}},
     {"action": "wait", "args": {"seconds": 1.0}},
     {"action": "done", "args": {"summary": "Montee de niveau terminee"}}
@@ -51,7 +54,7 @@ Retourne UNIQUEMENT un objet JSON strict :
 Regles :
 1. Propose 1 a 3 actions precises par tour.
 2. Pour `press`, tu peux passer `"repeat": 1..12` afin de repeter une touche en un seul appel.
-3. Utilise {"action": "scroll", "args": {"clicks": -3, "x": ..., "y": ...}} pour faire defiler les listes de dons ou pouvoirs au-dela de 6 lignes. Sur l'ecran des DONS, `up`/`down` changent de ligne de don et `left`/`right` selectionnent les niveaux superieurs d'un meme don (ex. Coup critique -> Science -> Maitrise) ; clique le bouton d'ajout en bas a droite (ou double-clique l'icone) puis `OK`.
+3. Sur l'ecran des DONS : utilise `scan_feats` pour lire 12 dons d'un coup, puis `up`/`down` (ligne) et `left`/`right` (rangs II/III d'un meme don). `enter` clique `OK` et n'ajoute PAS le don : pour ajouter le don affiche a droite, utilise {"action": "macro", "args": {"name": "select_feat"}} (ou `recommended_feat` en secours), puis `enter` quand `DONS RESTANTS = 0`. Utilise `scroll` pour les listes longues de pouvoirs.
 4. Si un ecran ne reagit pas comme attendu, appelle {"action": "probe", "args": {"objective": "...", "first_key": "..."}} pour laisser le Sondeur tester les touches.
 5. Des que ui_mode == HUD_INGAME apres validation, retourne immediatement {"action": "done", ...}.
 """
@@ -129,6 +132,8 @@ class LevelUpController:
         action_repeat_count = 0
         still_screen_streak = 0
         backend_errors = 0
+        pending_contact_sheet: Any = None
+        pending_scan_note: str = ""
 
         def _screen_still(before: Any, after: Any) -> bool:
             if before is None or after is None:
@@ -220,7 +225,7 @@ class LevelUpController:
                         if prev_img is not None:
                             sondeur_notes.clear()
                     if (
-                        (still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE or action_repeat_count >= ACTION_REPEAT_BEFORE_PROBE)
+                        still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE
                         and sondeur_runs < MAX_SONDEUR_RUNS
                     ):
                         if entry is not None and entry.get("id"):
@@ -248,6 +253,16 @@ class LevelUpController:
                 prompt_parts.append(f"ECRAN CONNU (verifie par le Sondeur) :\n{known_text}")
             if sondeur_notes:
                 prompt_parts.append("RAPPORT DU SONDEUR (test empirique sur l'ecran courant) :\n" + sondeur_notes[-1])
+            image_for_llm = img
+            if pending_contact_sheet is not None:
+                image_for_llm = pending_contact_sheet
+                prompt_parts.append(
+                    "PLANCHE-CONTACT DU BALAYAGE DES DONS :\n"
+                    + pending_scan_note
+                    + "\nLis les titres : pour revenir a la ligne `#i (up K)`, envoie `press(up, repeat=K)` suivi de `macro(select_feat)`."
+                )
+                pending_contact_sheet = None
+                pending_scan_note = ""
             prompt_parts.extend(
                 [
                     "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
@@ -256,7 +271,7 @@ class LevelUpController:
             )
             user_prompt = "\n\n".join(prompt_parts)
             try:
-                decision = self._call_backend(user_prompt, image=img)
+                decision = self._call_backend(user_prompt, image=image_for_llm)
                 backend_errors = 0
             except Exception as exc:
                 backend_errors += 1
@@ -317,10 +332,28 @@ class LevelUpController:
                         )
                     break
 
+                if name == "scan_feats":
+                    if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
+                        scan_res = self.driver_adapter.execute(name, args)
+                    elif use_live:
+                        scan_res = driver_mod.scan_list_titles(
+                            count=int(args.get("count", 12)),
+                            step_key=str(args.get("direction") or args.get("key") or "down"),
+                            remote_url=remote_url,
+                        )
+                    else:
+                        scan_res = None
+                    if isinstance(scan_res, dict) and scan_res.get("contact_sheet") is not None:
+                        pending_contact_sheet = scan_res["contact_sheet"]
+                        pending_scan_note = f"{scan_res.get('scanned', 0)} dons balayes."
+                    break
+
                 if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
                     self.driver_adapter.execute(name, args)
                 elif use_live:
-                    if name == "click":
+                    if name == "macro":
+                        driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
+                    elif name == "click":
                         driver_mod.do_click(
                             float(args.get("x", 512)),
                             float(args.get("y", 384)),

@@ -22,10 +22,8 @@ from core.paths import UI_KNOWLEDGE_PATH, ensure_runtime_dirs
 
 SIG_COLS = 32
 SIG_ROWS = 24
-# Distance moyenne (echelle 0-255) sous laquelle deux captures sont tenues pour le meme ecran.
-# Calibre sur des captures reelles de l'ecran de creation : meme ecran avec surbrillance
-# differente 3.6, un bouton qui change 2.0 ; grand panneau ouvert par-dessus 15.1, ecran decale 16.2.
-MATCH_THRESHOLD = 7.0
+# Distance moyenne (echelle 0-255) sur la zone centrale utile (sans bordure doree commune).
+MATCH_THRESHOLD = 4.5
 MAX_ENTRIES = 60
 MAX_KEYS_PER_SCREEN = 12
 
@@ -35,13 +33,17 @@ def _utc_now_iso() -> str:
 
 
 def screen_signature(img: Any) -> list[int] | None:
-    """Signature basse resolution d'une capture : grille grise 32x24, insensible aux petits details."""
+    """Signature basse resolution d'une capture : grille grise 32x24 sur la zone centrale utile (hors bordure)."""
     if img is None:
         return None
     try:
         from PIL import Image as PILImage
 
-        small = img.convert("L").resize((SIG_COLS, SIG_ROWS), PILImage.Resampling.BILINEAR)
+        gray = img.convert("L")
+        w, h = gray.size
+        if w >= 64 and h >= 64:
+            gray = gray.crop((int(w * 0.10), int(h * 0.08), int(w * 0.90), int(h * 0.92)))
+        small = gray.resize((SIG_COLS, SIG_ROWS), PILImage.Resampling.BILINEAR)
         return list(small.getdata())
     except Exception:
         return None

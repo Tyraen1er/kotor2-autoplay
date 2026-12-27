@@ -599,7 +599,7 @@ def run_player_turn(
             chargen_attempted = True
             try:
                 cg_mod = load_nest_module("Joueur", "content/chargen_controller.py")
-                cg_res = cg_mod.CharacterCreationController(backend, max_steps=60, dry_run=False).run()
+                cg_res = cg_mod.CharacterCreationController(backend, max_steps=0, dry_run=False).run()
                 action_labels.append(f"chargen({cg_res.get('status', '')})")
                 if cg_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)

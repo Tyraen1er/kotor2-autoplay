@@ -790,6 +790,100 @@ def build_probe_comparison(before: Image.Image, after: Image.Image, key: str, ch
     return canvas
 
 
+def build_list_contact_sheet(
+    crops: list[Image.Image],
+    *,
+    step_key: str = "down",
+) -> Image.Image:
+    """Assemble une planche-contact numerotee des bandeaux de titre captures lors d'un balayage clavier.
+
+    Chaque ligne indique l'index `#i` et le nombre exact d'appuis en sens inverse (`up K` ou `down K`)
+    pour revenir sur cet element depuis la position finale du curseur.
+    """
+    if not crops:
+        return Image.new("RGB", (420, 60), (14, 18, 16))
+    rev_key = "up" if str(step_key).lower() == "down" else "down"
+    total = len(crops)
+    row_w = max(c.width for c in crops)
+    row_h = max(c.height for c in crops)
+    label_w = 112
+    pad = 4
+    header_h = 22
+    canvas_w = label_w + row_w + pad * 2
+    canvas_h = header_h + total * (row_h + pad) + pad
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (12, 16, 15))
+    draw = ImageDraw.Draw(canvas)
+    draw.text(
+        (6, 4),
+        f"PLANCHE ({total} elements, sens={step_key}) -> retour via {rev_key} K",
+        fill=(140, 255, 180),
+    )
+    for idx, crop in enumerate(crops):
+        y = header_h + idx * (row_h + pad)
+        back = total - 1 - idx
+        tag = f"#{idx} (actuel)" if back == 0 else f"#{idx} ({rev_key} {back})"
+        draw.rectangle([(pad, y), (label_w - 2, y + row_h - 1)], fill=(20, 34, 30), outline=(60, 120, 100))
+        draw.text((pad + 6, y + max(2, (row_h - 12) // 2)), tag, fill=(255, 230, 140))
+        canvas.paste(crop.convert("RGB"), (label_w + pad, y))
+    return canvas
+
+
+def scan_list_titles(
+    count: int = 12,
+    *,
+    step_key: str = "down",
+    crop_box_1024: tuple[int, int, int, int] = (512, 222, 905, 274),
+    delay_s: float = 0.14,
+    backend: str = "scan",
+    remote_url: str | None = None,
+) -> dict[str, Any]:
+    """Balaye une liste UI au clavier sans appel LLM et retourne une planche-contact des titres."""
+    n = max(1, min(20, int(count)))
+    key = "up" if str(step_key).strip().lower() == "up" else "down"
+    crops: list[Image.Image] = []
+    last_img: Image.Image | None = None
+    prev_crop_l: Image.Image | None = None
+
+    def _crop_title(full_img: Image.Image) -> Image.Image:
+        w, h = full_img.size
+        sx, sy = w / 1024.0, h / 768.0
+        l, t, r, b = crop_box_1024
+        box = (
+            max(0, int(round(l * sx))),
+            max(0, int(round(t * sy))),
+            min(w, int(round(r * sx))),
+            min(h, int(round(b * sy))),
+        )
+        return full_img.convert("RGB").crop(box)
+
+    for idx in range(n):
+        if STOP_REQUEST_PATH.is_file():
+            break
+        if idx > 0:
+            do_press(key, hold=0.05, backend=backend, remote_url=remote_url)
+            time.sleep(max(0.05, float(delay_s)))
+        img = do_capture(grid=False, focus=(idx == 0), remote_url=remote_url)
+        last_img = img
+        crop = _crop_title(img)
+        crop_l = crop.convert("L")
+        if prev_crop_l is not None:
+            diff_mean = ImageStat.Stat(ImageChops.difference(prev_crop_l, crop_l)).mean[0]
+            if diff_mean < 1.2:
+                # Fin de liste atteinte : le titre ne change plus.
+                break
+        crops.append(crop)
+        prev_crop_l = crop_l
+
+    sheet = build_list_contact_sheet(crops, step_key=key)
+    return {
+        "ok": True,
+        "scanned": len(crops),
+        "step_key": key,
+        "contact_sheet": sheet,
+        "last_image": last_img,
+    }
+
+
 def probe_key(
     key: str,
     *,
@@ -1996,8 +2090,32 @@ def run_ui_macro(
     if m == "new_game":
         # Bouton "Nouvelle partie" au menu principal (1024x768 : (620, 355))
         click_res = menu_click(620, 355)
+        # Garer le curseur dans un coin neutre pour ne pas survoler de force la 4e silhouette sur class_select
+        try:
+            if remote_url:
+                requests.post(f"{remote_url.rstrip('/')}/move", json={"x": 40, "y": 40}, timeout=2.0)
+            else:
+                win_now = find_kotor2_window()
+                if win_now:
+                    _move_cursor_abs(win_now["left"] + 40, win_now["top"] + 40)
+        except Exception:
+            pass
         time.sleep(float(a.get("wait_s", 1.5)))
         return {"ok": True, "macro": m, "click": click_res, "game_state": read_game_state()}
+
+    if m == "select_feat":
+        # Bouton "CHOISIR DON" en bas a droite de l'ecran Dons (1024x768 : (708, 618))
+        click_res = menu_click(708, 618)
+        time.sleep(float(a.get("wait_s", 0.35)))
+        return {"ok": True, "macro": m, "click": click_res}
+
+    if m == "recommended_feat":
+        # Filet de securite sur l'ecran Dons : "RECOMMANDE" (520, 678) puis "OK" (330, 678)
+        c1 = menu_click(520, 678)
+        time.sleep(0.5)
+        c2 = menu_click(330, 678)
+        time.sleep(float(a.get("wait_s", 0.8)))
+        return {"ok": True, "macro": m, "click_recommended": c1, "click_ok": c2}
 
     if m == "quicksave":
         before_mtime = _get_quicksave_mtime()

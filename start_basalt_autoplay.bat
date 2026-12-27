@@ -6,4 +6,9 @@ set "CONFIG_PATH=%PROJECT_ROOT%config\basalt_autoplay.json"
 
 echo [Kotor2-autoplay] Starting Basalt server with %CONFIG_PATH%
 "%BASALT_EXE%" serve --config "%CONFIG_PATH%"
+if errorlevel 1 (
+    echo.
+    echo [ERREUR] Basalt s'est arrete avec le code %errorlevel%.
+    pause
+)
 endlocal
