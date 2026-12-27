@@ -77,16 +77,20 @@ Regles :
 1. Propose 1 a 3 actions precises par tour.
 2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
 3. Si une fenetre d'aide, infobulle ou avertissement bloque l'ecran, ferme-la TOUJOURS avec {"action": "press", "args": {"key": "enter"}} (jamais a la souris).
-4. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
-5. Ecran des DONS (IMPORTANT) :
+4. MODE PERSONNAGE RAPIDE (si `creation_mode == "Rapide"` ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) :
+   - Sur `mode_select`, choisis `Personnage rapide` (`press(enter)`).
+   - Sur l'ecran recapitulatif (`Portrait`, `Nom`, `Jouer`), les attributs/competences/dons sont VERROUILLES et deja valides : N'ESSAIE JAMAIS de les modifier ! Passe directement a `Nom` (`down` puis `enter`), saisis le nom (`type_text` puis `enter`), puis selectionne `Jouer` (`down` puis `enter`).
+   - Sur la popup `prologue_choice`, respecte `skip_prologue` (`false` = choisir **Jouer le prologue**).
+5. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
+6. Ecran des DONS (mode Personnalise uniquement) :
    - Utilise D'ABORD {"action": "scan_feats", "args": {"count": 12, "direction": "down"}} pour lire 12 dons d'un coup sur une seule planche-contact ! Chaque ligne indique `#i (up K)` = le nombre exact d'appuis `up` pour revenir sur ce don.
    - `up`/`down` parcourent les lignes de dons (colonne 1). `right` ne valide PAS un don : il deplace le curseur en colonne 2 (rang II, niveau 4+ indisponible au niveau 1). Reste en colonne 1 (utilise `left` si tu es sur un rang II/III).
    - NE PRESSE JAMAIS `enter` pour ajouter un don : sur l'ecran Dons, `enter` clique `OK` et ouvre un avertissement si `DONS RESTANTS > 0` ! Pour ajouter le don affiche a droite, utilise {"action": "macro", "args": {"name": "select_feat"}} ; puis SEULEMENT quand `DONS RESTANTS = 0`, valide avec {"action": "press", "args": {"key": "enter"}}.
    - Si le don cible reste introuvable apres 2 balayages `scan_feats`, utilise {"action": "macro", "args": {"name": "recommended_feat"}} pour choisir un don valide et continuer.
-6. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} puis `press(enter)`.
-7. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie.
-8. Si un ecran ne reagit pas au clavier, appelle {"action": "probe", "args": {"key": "<touche>", "goal": "<objectif>"}} pour laisser le Sondeur explorer l'ecran (budget limite).
-9. Applique en priorite les lignes « ECRAN CONNU » et les conclusions du SONDEUR. Ne repete pas une action sans effet.
+7. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} puis `press(enter)`.
+8. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie.
+9. Si un ecran ne reagit pas au clavier, appelle {"action": "probe", "args": {"key": "<touche>", "goal": "<objectif>"}} pour laisser le Sondeur explorer l'ecran (budget limite).
+10. Applique en priorite les lignes « ECRAN CONNU » et les conclusions du SONDEUR. Ne repete pas une action sans effet.
 """
 
 
@@ -130,7 +134,7 @@ class CharacterCreationController:
             "agent_name": "Joueur",
         }
         if "max_tokens" in params or accepts_kw:
-            kwargs["max_tokens"] = 1024
+            kwargs["max_tokens"] = 512
         if mime and ("image_mime" in params or accepts_kw):
             kwargs["image_mime"] = mime
         res = self.backend.chat_json(**kwargs)
@@ -221,9 +225,10 @@ class CharacterCreationController:
         mouse_unlocked = False
         pending_contact_sheet: Any = None
         pending_scan_note: str = ""
-        last_model_step: str = ""
-        stage_streak = 0
+        stage_counts: dict[str, int] = {}
         feats_fallback_used = False
+        has_confirmed_play = False
+        loading_waits = 0
 
         def _screen_still(before: Any, after: Any) -> bool:
             try:
@@ -376,6 +381,24 @@ class CharacterCreationController:
                     "history": history,
                 }
 
+            # Court-circuit 0-LLM sur ecran de chargement noir (LOADING) et videos BIK d'intro apres validation Jouer
+            if use_live and ui_mode == "LOADING" and loading_waits < 45:
+                loading_waits += 1
+                still_screen_streak = 0
+                self._log("loading_wait", step=step_idx, count=loading_waits)
+                time.sleep(2.0)
+                continue
+            if ui_mode != "LOADING":
+                loading_waits = 0
+            if use_live and ui_mode == "DIALOGUE_OR_CUTSCENE" and has_confirmed_play:
+                self._log("intro_cutscene_skip", step=step_idx)
+                try:
+                    driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
+                except Exception:
+                    pass
+                time.sleep(1.5)
+                continue
+
             # Raccourci deterministe sur le menu principal (borne a 2 essais max pour ne jamais boucler a l'infini)
             if ui_mode != "MAIN_MENU":
                 main_menu_shortcut_tries = 0
@@ -416,9 +439,17 @@ class CharacterCreationController:
                 self._log("main_menu_shortcut_exhausted", step=step_idx, attempts=MAX_MAIN_MENU_SHORTCUTS)
 
             step_label = f"{step_idx}/{self.max_steps}" if self.max_steps > 0 else f"{step_idx}"
+            if str(self.build.get("creation_mode") or "").lower() == "rapide":
+                prompt_build = {
+                    k: self.build[k]
+                    for k in ("archetype", "ruleset", "creation_mode", "gender", "class_fr", "class_en", "name", "skip_prologue")
+                    if k in self.build
+                }
+            else:
+                prompt_build = self.build
             prompt_parts = [
-                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee (dernier recours)' if mouse_unlocked else 'bloquee (clavier uniquement)'}",
-                f"BUILD CIBLE :\n{json.dumps(self.build, ensure_ascii=False, indent=2)}",
+                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee (dernier recours)' if mouse_unlocked else 'bloquee (clavier uniquement, sauf class_select)'}",
+                f"BUILD CIBLE :\n{json.dumps(prompt_build, ensure_ascii=False, indent=2)}",
                 f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
                 "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
             ]
@@ -479,28 +510,27 @@ class CharacterCreationController:
             )
 
             model_step = str(decision.get("step") or "").strip().lower()
-            if model_step and model_step == last_model_step:
-                stage_streak += 1
-            else:
-                last_model_step = model_step
-                stage_streak = 1 if model_step else 0
-            if model_step and stage_streak >= MAX_STEPS_PER_STAGE:
+            if model_step in ("confirm", "prologue_choice", "ingame"):
+                has_confirmed_play = True
+            if model_step:
+                stage_counts[model_step] = stage_counts.get(model_step, 0) + 1
+            if model_step and stage_counts.get(model_step, 0) >= MAX_STEPS_PER_STAGE:
                 if model_step == "feats" and use_live and not feats_fallback_used:
                     feats_fallback_used = True
-                    stage_streak = 0
-                    self._log("feats_auto_recommended", step=step_idx, reason="stage_streak_limit")
+                    stage_counts[model_step] = 0
+                    self._log("feats_auto_recommended", step=step_idx, reason="stage_count_limit")
                     try:
                         driver_mod.run_ui_macro("recommended_feat", remote_url=remote_url)
                         history.append("macro(recommended_feat:auto)")
                     except Exception as exc:
                         self._log("action_error", step=step_idx, action="macro", error=str(exc))
                     continue
-                self._log("stage_stuck_give_up", step=step_idx, model_step=model_step, stage_streak=stage_streak)
+                self._log("stage_stuck_give_up", step=step_idx, model_step=model_step, stage_count=stage_counts[model_step])
                 return {
                     "ok": False,
                     "steps": step_idx,
                     "status": "STAGE_STUCK",
-                    "error": f"Etape {model_step!r} bloquee apres {stage_streak} pas consecutifs.",
+                    "error": f"Etape {model_step!r} bloquee apres {stage_counts[model_step]} pas.",
                     "build": self.build,
                     "game_state": last_gs,
                     "history": history,

@@ -2262,7 +2262,7 @@ class TestAutoplaySystem(unittest.TestCase):
             ad = StillAdapter()
             chargen_mod.CharacterCreationController(backend=vb, max_steps=5, driver_adapter=ad).run()
             self.assertEqual(len(sondeur_called), 1, "Sondeur devait se declencher malgre les variations de pixels")
-            self.assertEqual(vb.max_tokens_seen[0], 1024)
+            self.assertEqual(vb.max_tokens_seen[0], 512)
 
             # F12 declenche pendant l'appel Vision -> STOPPED_BY_USER, zero action executee
             STOP_REQUEST_PATH.unlink(missing_ok=True)

@@ -449,6 +449,7 @@ def run_player_turn(
     chargen_attempted = False
     dialogue_attempted = False
     levelup_attempted = False
+    pending_levelup = False
     expected_module: str | None = None
     prev_img: Any = None
     last_gs: dict[str, Any] = {}
@@ -708,16 +709,26 @@ def run_player_turn(
             except Exception:
                 pass
 
+        if any(k in fb_low for k in ("niveau sup", "nouveau niveau", "level up", "montée de niveau", "montee de niveau")):
+            pending_levelup = True
+
         if (
             use_live_driver
             and not last_gs.get("combat")
             and not directive
             and not levelup_attempted
-            and last_ui_mode == "MODAL_GUI"
-            and any(k in fb_low for k in ("niveau", "level"))
+            and (
+                (last_ui_mode == "MODAL_GUI" and any(k in fb_low for k in ("niveau", "level")))
+                or (pending_levelup and last_ui_mode in ("HUD_INGAME", "MODAL_GUI"))
+            )
         ):
             levelup_attempted = True
+            pending_levelup = False
             try:
+                if last_ui_mode == "HUD_INGAME":
+                    # Ouvrir la fiche personnage (c) pour acceder au bouton Montee de niveau
+                    driver_mod.do_press("c", hold=0.08, remote_url=remote_url)
+                    time.sleep(0.6)
                 lu_res = LevelUpController(backend, max_steps=16, dry_run=False).run()
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
                 if lu_res.get("status") == "STOPPED_BY_USER":

@@ -512,8 +512,9 @@ def plan_character_creation_build(
     archetype: str = "sentinel_balanced",
     name: str = "Exile",
     ruleset: str = "auto",
+    creation_mode: str = "Rapide",
 ) -> dict[str, Any]:
-    """Genere un plan complet de creation de personnage KotOR 2 (30 points d'attributs exacts)."""
+    """Genere un plan complet de creation de personnage KotOR 2 (mode Rapide par defaut, ou Personnalise 30 pts)."""
     key = (archetype or "sentinel_balanced").strip().lower()
     if key not in _CHARGEN_ARCHETYPES:
         key = "sentinel_balanced"
@@ -525,6 +526,7 @@ def plan_character_creation_build(
     point_buy_total = sum(_kotor2_point_buy_cost(v) for v in attrs.values())
 
     safe_name = "".join(ch for ch in str(name or "Exile") if ch.isalnum() or ch in (" ", "-")).strip()[:18] or "Exile"
+    mode_norm = "Personnalise" if str(creation_mode or "").strip().lower().startswith("personnal") else "Rapide"
 
     starting_feat = str(preset["starting_feat"])
     if active_ruleset == "D20_Overhaul":
@@ -542,7 +544,7 @@ def plan_character_creation_build(
         "gender": preset["gender"],
         "class_fr": preset["class_fr"],
         "class_en": preset["class_en"],
-        "creation_mode": "Personnalise",
+        "creation_mode": mode_norm,
         "attributes": attrs,
         "point_buy_total": point_buy_total,
         "point_buy_expected": 30,

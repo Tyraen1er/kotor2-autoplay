@@ -107,7 +107,7 @@ class LevelUpController:
             "agent_name": "Joueur",
         }
         if "max_tokens" in params or accepts_kw:
-            kwargs["max_tokens"] = 1024
+            kwargs["max_tokens"] = 512
         if mime and ("image_mime" in params or accepts_kw):
             kwargs["image_mime"] = mime
         res = self.backend.chat_json(**kwargs)
@@ -134,6 +134,7 @@ class LevelUpController:
         backend_errors = 0
         pending_contact_sheet: Any = None
         pending_scan_note: str = ""
+        stage_counts: dict[str, int] = {}
 
         def _screen_still(before: Any, after: Any) -> bool:
             if before is None or after is None:
@@ -289,6 +290,19 @@ class LevelUpController:
             actions = decision.get("actions") or []
             if not isinstance(actions, list):
                 actions = []
+            lu_step = str(decision.get("step") or "").strip().lower()
+            if lu_step:
+                stage_counts[lu_step] = stage_counts.get(lu_step, 0) + 1
+                if stage_counts[lu_step] >= 12:
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "STAGE_STUCK",
+                        "error": f"Etape levelup {lu_step!r} bloquee apres {stage_counts[lu_step]} pas.",
+                        "plan": self.plan,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
 
             for act in actions[:6]:
                 if STOP_REQUEST_PATH.is_file():
