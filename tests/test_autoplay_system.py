@@ -2099,7 +2099,7 @@ class TestAutoplaySystem(unittest.TestCase):
                 next_seq=3,
                 dry_run=True,
             )
-            self.assertEqual(sp_rep.status, "RESPONSE")
+            self.assertEqual(sp_rep.status, "BACKEND_ERROR")
             self.assertIn("Erreur", sp_rep.reason)
 
             dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")

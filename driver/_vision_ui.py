@@ -166,8 +166,14 @@ def detect_ui_mode(gs: dict[str, Any] | None, img: Image.Image | None = None) ->
     main_menu_img = is_main_menu_image(img) if img is not None else False
 
     if gs is None or not gs.get("fresh"):
-        if gs is not None and gs.get("ingame") is True and float(gs.get("age_s") or 999.0) < 30.0:
-            return "LOADING"
+        if gs is not None and gs.get("ingame") is True:
+            # Sur un menu modal (inventaire/carte/equipement/etabli), Odyssey fige game_state.txt :
+            # conserver MODAL_GUI au lieu de deriver vers LOADING puis CHARGEN a l'expiration de fresh.
+            if gs.get("hud_visible") is False and int(gs.get("gui_panels") or 0) >= 4:
+                if img is None or (not main_menu_img and ImageStat.Stat(img.convert("L")).mean[0] >= 8.0):
+                    return "MODAL_GUI"
+            if float(gs.get("age_s") or 999.0) < 30.0:
+                return "LOADING"
         if img is not None:
             if main_menu_img:
                 return "MAIN_MENU"

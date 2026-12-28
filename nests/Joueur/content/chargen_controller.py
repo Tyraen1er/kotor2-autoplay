@@ -33,6 +33,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
         sys.path.insert(0, _p)
 
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core.handoff import update_relay_status  # noqa: E402
 from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
 from core.specialist_runner import load_nest_module  # noqa: E402
 from core.ui_knowledge import UIKnowledge  # noqa: E402
@@ -187,6 +188,14 @@ class CharacterCreationController:
         self.session_dir = self._sessions_dir / f"chargen_{time.strftime('%Y%m%d_%H%M%S')}"
         self._log_path = self.session_dir / CHARGEN_JOURNAL_NAME
         print(f"[CHARGEN] Journal : {self._log_path}", flush=True)
+        try:
+            update_relay_status(
+                active_agent="Joueur:chargen",
+                session_id=self.session_dir.name,
+                lock_held=(not self.dry_run) and (self.driver_adapter is None),
+            )
+        except Exception:
+            pass
         result = self._run()
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -557,9 +566,11 @@ class CharacterCreationController:
             else:
                 prompt_build = self.build
             mouse_allowed_now = mouse_unlocked or ui_mode == "MAIN_MENU"
+            # #5 : placer le bloc stable (BUILD CIBLE) en debut de prompt utilisateur pour maximiser le prompt-cache Basalt,
+            # et les champs variables par pas a la fin.
             prompt_parts = [
-                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee' if mouse_allowed_now else 'bloquee (clavier uniquement, sauf class_select)'}",
                 f"BUILD CIBLE :\n{json.dumps(prompt_build, ensure_ascii=False, indent=2)}",
+                f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee' if mouse_allowed_now else 'bloquee (clavier uniquement, sauf class_select)'}",
                 f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
                 "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
             ]

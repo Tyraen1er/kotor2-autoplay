@@ -89,12 +89,14 @@ class StuckDetector:
         self._pos_history: list[tuple[float, float]] = []
         self._visual_stagnation_streak: int = 0
         self._target_hp_history: list[int | None] = []
+        self._last_target_sig: tuple[Any, Any] | None = None
         self._last_module: str | None = None
 
     def reset(self) -> None:
         self._pos_history.clear()
         self._visual_stagnation_streak = 0
         self._target_hp_history.clear()
+        self._last_target_sig = None
         self._last_module = None
 
     @staticmethod
@@ -303,7 +305,7 @@ class StuckDetector:
                         )
 
         dr_hits = sum(1 for ln in cb_lines if _DR_BURST_RE.search(ln))
-        if dr_hits >= 2 and not grace_active:
+        if state.get("combat") and dr_hits >= 2 and not grace_active:
             return self._result(
                 "COMBAT_CRISIS",
                 "medium",
@@ -314,7 +316,14 @@ class StuckDetector:
         if target_hp_history is not None:
             th_hist = [v for v in target_hp_history if v is not None]
         else:
-            if state.get("target_valid") and state.get("target_hp") is not None:
+            if not state.get("combat") or not state.get("target_valid") or state.get("target_hp") is None:
+                self._target_hp_history.clear()
+                self._last_target_sig = None
+            else:
+                cur_sig = (state.get("target_name"), state.get("target_id"))
+                if self._last_target_sig is not None and cur_sig != self._last_target_sig:
+                    self._target_hp_history.clear()
+                self._last_target_sig = cur_sig
                 self._target_hp_history.append(int(state["target_hp"]))
                 self._target_hp_history = self._target_hp_history[-8:]
             th_hist = [v for v in self._target_hp_history if v is not None]

@@ -1718,8 +1718,14 @@ def run_player_turn(
                 )
 
             if act_name == "done":
-                if not step_had_action_error and action_error_count == 0 and directive_action_errors == 0:
-                    _report_directive_outcome(True, note="objectif atteint")
+                # #10 : ne crediter une tactique que si au moins une action/progression a eu lieu
+                if (
+                    (directive_actions_succeeded > 0 or step_had_action_success or bool(directive_progression_note))
+                    and not step_had_action_error
+                    and action_error_count == 0
+                    and directive_action_errors == 0
+                ):
+                    _report_directive_outcome(True, note=directive_progression_note or "objectif atteint")
                 summary = str(act_args.get("summary") or decision.get("thought") or "Objectif atteint.")
                 return HandoffReport(
                     session_id=session_id,

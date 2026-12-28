@@ -201,6 +201,7 @@ def run_specialist_turn(
         {"role": "user", "content": first_user_content},
     ]
 
+    backend_failed = False
     for turn_idx in range(max_tool_turns + 1):
         force_final = turn_idx == max_tool_turns
         if turn_idx > 0:
@@ -235,6 +236,7 @@ def run_specialist_turn(
                 messages=messages,
             )
         except Exception as exc:
+            backend_failed = True
             final_payload = {
                 "thought": f"Erreur backend LLM ({type(exc).__name__})",
                 "diagnosis": f"Erreur d'appel modele specialiste {nest_name}: {exc}",
@@ -302,7 +304,7 @@ def run_specialist_turn(
         from_nest=nest_name,
         to_nest="Resolveur",
         incident_id=input_report.incident_id,
-        status="RESPONSE",
+        status="BACKEND_ERROR" if backend_failed else "RESPONSE",
         reason=diagnosis[:240] if diagnosis else f"Specialist {nest_name} response",
         question=input_report.question,
         directive=recommendation,

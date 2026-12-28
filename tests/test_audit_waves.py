@@ -363,5 +363,125 @@ class TestAuditVague2(unittest.TestCase):
         self.assertEqual(res.get("status"), "EMPTY_DECISION_LOOP")
 
 
+class TestAuditVague3(unittest.TestCase):
+    """Vague 3 : #5 (prefixe stable), #10 (tactique non creditee sans action / BACKEND_ERROR), #11 (faux diagnostics), Note."""
+
+    def test_v3_11_combat_crisis_requires_active_combat_and_same_target(self) -> None:
+        sd_mod = load_nest_module("Joueur", "content/stuck_detector.py")
+        det = sd_mod.StuckDetector()
+
+        # [RD] et [RES] hors combat -> pas de COMBAT_CRISIS
+        res_ooc = det.evaluate(
+            gs={"ingame": True, "fresh": True, "module": "101per", "combat": False, "hp": 30, "max_hp": 30},
+            screen_diff_pct=5.0,
+            action_history=[],
+            feedback_lines="",
+            combat_lines="[RD] -5\n[RÉS] -5",
+            ui_mode="HUD_INGAME",
+        )
+        self.assertIsNone(res_ooc)
+
+        # Deux cibles hors combat puis une 3e en combat -> historique reinitialise, pas de COMBAT_CRISIS
+        for hp_val, tname in ((10, "DroidA"), (14, "DroidB")):
+            det.evaluate(
+                gs={"ingame": True, "fresh": True, "module": "101per", "combat": False, "target_valid": True, "target_name": tname, "target_hp": hp_val, "hp": 30, "max_hp": 30},
+                screen_diff_pct=5.0,
+                action_history=[],
+                feedback_lines="",
+                combat_lines="",
+                ui_mode="HUD_INGAME",
+            )
+        res_c = det.evaluate(
+            gs={"ingame": True, "fresh": True, "module": "101per", "combat": True, "target_valid": True, "target_name": "DroidC", "target_hp": 16, "hp": 30, "max_hp": 30},
+            screen_diff_pct=5.0,
+            action_history=[],
+            feedback_lines="",
+            combat_lines="",
+            ui_mode="HUD_INGAME",
+        )
+        self.assertIsNone(res_c)
+
+    def test_v3_11_modal_gui_preserved_when_telemetry_expires(self) -> None:
+        import driver._vision_ui as vui
+        from PIL import Image
+
+        img = Image.new("RGB", (320, 240), (60, 70, 80))
+        gs_stale_10s = {"ingame": True, "fresh": False, "age_s": 10.0, "hud_visible": False, "gui_panels": 4}
+        gs_stale_80s = {"ingame": True, "fresh": False, "age_s": 80.0, "hud_visible": False, "gui_panels": 4}
+        self.assertEqual(vui.detect_ui_mode(gs_stale_10s, img), "MODAL_GUI")
+        self.assertEqual(vui.detect_ui_mode(gs_stale_80s, img), "MODAL_GUI")
+
+    def test_v3_10_done_without_action_does_not_credit_tactics_memory(self) -> None:
+        pa_mod = load_nest_module("Joueur", "content/player_agent.py")
+        from core.handoff import HandoffReport
+
+        marked: list[tuple[str, bool]] = []
+
+        class FakeMem:
+            def mark_outcome(self, inc_id: str, *, succeeded: bool, note: str = "") -> None:
+                marked.append((inc_id, succeeded))
+
+            def format_for_prompt(self, **_kw: Any) -> str:
+                return ""
+
+        class FakeAdapter:
+            sessions_dir = SESSIONS_DIR
+
+            def observe(self) -> dict[str, Any]:
+                return {
+                    "game_state": {"fresh": True, "ingame": True, "leader_valid": True, "module": "101per", "x": 1.0, "y": 2.0, "hp": 30, "max_hp": 30, "combat": False, "dlg_active": False, "paused": True},
+                    "ui_mode": "HUD_INGAME",
+                    "image": None,
+                }
+
+            def execute(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                return {"ok": True}
+
+        class DoneOnlyBackend:
+            def chat_json(self, **_kw: Any) -> dict[str, Any]:
+                return {"thought": "done", "actions": [{"action": "done", "args": {"summary": "deja fait"}}]}
+
+        in_rep = HandoffReport(
+            session_id="test_v3_10",
+            seq=1,
+            from_nest="Resolveur",
+            to_nest="Joueur",
+            incident_id="inc_0001",
+            status="DIRECTIVE",
+            directive="Ouvrir le sas",
+        )
+        res = pa_mod.run_player_turn(
+            DoneOnlyBackend(),
+            input_report=in_rep,
+            session_id="test_v3_10",
+            next_seq=2,
+            max_steps=2,
+            driver_adapter=FakeAdapter(),
+            tactics_memory=FakeMem(),
+        )
+        self.assertEqual(res.status, "DONE")
+        self.assertEqual(marked, [])
+
+    def test_v3_10_specialist_backend_error_returns_backend_error_status(self) -> None:
+        from core.handoff import HandoffReport
+        from core.specialist_runner import run_specialist_turn
+
+        class FailingBackend:
+            def chat_json(self, **_kw: Any) -> dict[str, Any]:
+                raise RuntimeError("basalt_down")
+
+        req = HandoffReport(
+            session_id="test_v3_10_sp",
+            seq=1,
+            from_nest="Resolveur",
+            to_nest="Enigmes",
+            incident_id="inc_0002",
+            status="REQUEST",
+            question="Quel code ?",
+        )
+        rep = run_specialist_turn("Enigmes", FailingBackend(), req, session_id="test_v3_10_sp", next_seq=2)
+        self.assertEqual(rep.status, "BACKEND_ERROR")
+
+
 if __name__ == "__main__":
     unittest.main()
