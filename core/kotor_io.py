@@ -103,8 +103,9 @@ def _save_mtime(path: Path) -> float:
         return 0.0
 
 
-def _read_save_last_module(save_dir: Path) -> str:
-    nfo = save_dir / "savenfo.res"
+def read_save_last_module(save_dir: Path) -> str:
+    """Lit LASTMODULE dans savenfo.res en lecture seule (minuscules), ou '' si illisible."""
+    nfo = Path(save_dir) / "savenfo.res"
     if not nfo.is_file():
         return ""
     ensure_pykotor_path()
@@ -117,6 +118,9 @@ def _read_save_last_module(save_dir: Path) -> str:
     except Exception:
         pass
     return ""
+
+
+_read_save_last_module = read_save_last_module
 
 
 def resolve_kotor_save_dir(
@@ -143,10 +147,23 @@ def resolve_kotor_save_dir(
         candidates.sort(key=_save_mtime, reverse=True)
         hint = (module_hint or "").strip().lower()
         if hint and hint != "dry_run":
-            # Check the 8 most recent saves first to match current live module
-            for cand in candidates[:8]:
-                if hint in cand.name.lower() or _read_save_last_module(cand) == hint:
-                    return cand
+            # Priorite absolue au LASTMODULE reellement lisible dans savenfo.res :
+            # un dossier dont le nom contient hint mais dont LASTMODULE le contredit est ecarte.
+            recent = candidates
+            unreadable_name_matches: list[Path] = []
+            for cand in recent:
+                actual_mod = read_save_last_module(cand)
+                if actual_mod:
+                    if actual_mod == hint:
+                        return cand
+                    # LASTMODULE lisible et different de hint -> ne pas se fier au nom du dossier
+                    continue
+                if hint in cand.name.lower():
+                    unreadable_name_matches.append(cand)
+            if unreadable_name_matches:
+                return unreadable_name_matches[0]
+            # Aucun LASTMODULE ne correspond. Ne pas selectionner une partie incompatible.
+            return None
         return candidates[0]
 
     alias = EXTENDED_SAVE_ALIASES.get(key)

@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,7 +25,11 @@ from core.kotor_io import resolve_kotor_save_dir  # noqa: E402
 from core.paths import CLOUDSAVES_DIR, KOTOR2_DIR  # noqa: E402
 from driver import sector_map as drv_sm  # noqa: E402
 
-DEFAULT_MAP_JSON = drv_sm.DEFAULT_MAP_JSON
+def _get_default_map_json() -> Path:
+    override = os.environ.get("KOTOR2_AREA_MAP_PATH", "").strip()
+    if override:
+        return Path(override)
+    return Path(tempfile.gettempdir()) / "kotor2_area_map.json"
 
 
 def _summarize_amap(
@@ -111,11 +117,12 @@ def rebuild_live_module_map(
         if save_name and str(save_name).strip().lower() not in ("none", "raw", "rim_only"):
             save_path = resolve_kotor_save_dir(save_name, cloudsaves_dir=CLOUDSAVES_DIR, module_hint=mod)
 
+        map_out = _get_default_map_json()
         amap = drv_sm.extract_from_installation(
             mod,
             kotor2_dir=KOTOR2_DIR,
             save_path=save_path,
-            map_out=DEFAULT_MAP_JSON,
+            map_out=map_out,
         )
         if x is not None or y is not None:
             if x is not None:
@@ -127,8 +134,8 @@ def rebuild_live_module_map(
                 float(amap.pc_initial.get("y", 0.0)),
             )
             amap.data["pc"] = amap.pc_initial
-            amap.save(DEFAULT_MAP_JSON)
-        return _summarize_amap(amap, DEFAULT_MAP_JSON, x, y)
+            amap.save(map_out)
+        return _summarize_amap(amap, map_out, x, y)
     except Exception as exc:
         return {"ok": False, "module": mod, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -153,7 +160,7 @@ def plan_route(
     module_hint: str = "",
 ) -> dict[str, Any]:
     """Planifie un itineraire multi-waypoints depuis la carte sectorisee et liste les portes sur le trajet."""
-    path = Path(map_path) if map_path else DEFAULT_MAP_JSON
+    path = Path(map_path) if map_path else _get_default_map_json()
     mod_hint = str(module_hint or "").strip().lower()
     if mod_hint == "dry_run":
         mod_hint = ""

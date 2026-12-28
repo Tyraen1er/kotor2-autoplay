@@ -20,6 +20,7 @@ import argparse
 import heapq
 import json
 import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -50,7 +51,48 @@ except ImportError:
         return cand if cand.is_dir() else _CORE_CLOUDSAVES_DIR / name
 
 
-DEFAULT_MAP_JSON = Path(tempfile.gettempdir()) / "kotor2_area_map.json"
+_DEFAULT_MAP_SENTINEL: Any = object()
+
+
+def get_default_map_json() -> Path:
+    """Resout dynamiquement le chemin du cache carte via KOTOR2_AREA_MAP_PATH ou %TEMP%."""
+    env_path = os.environ.get("KOTOR2_AREA_MAP_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(tempfile.gettempdir()) / "kotor2_area_map.json"
+
+
+DEFAULT_MAP_JSON = get_default_map_json()
+
+
+def make_poi_key(
+    module: str,
+    kind: str,
+    tag: str,
+    x: float,
+    y: float,
+    instance_id: str | int | None = None,
+) -> str:
+    """Construit une cle d'instance stable pour distinguer les objets homonymes."""
+    mod = (module or "area").strip().lower()
+    k = (kind or "poi").strip().lower()
+    t = (tag or "unnamed").strip().lower()
+    if instance_id is not None and str(instance_id).strip():
+        return f"{mod}:{k}:{t}#{str(instance_id).strip()}"
+    return f"{mod}:{k}:{t}@{float(x):.1f},{float(y):.1f}"
+
+
+def _ensure_poi_keys(module: str, entries: list[dict[str, Any]]) -> None:
+    for entry in entries:
+        if not entry.get("poi_key"):
+            entry["poi_key"] = make_poi_key(
+                module,
+                str(entry.get("kind", "poi")),
+                str(entry.get("tag") or entry.get("name") or "poi"),
+                float(entry.get("x", 0.0)),
+                float(entry.get("y", 0.0)),
+                instance_id=entry.get("instance_id"),
+            )
 KOTOR2_DIR = Path(_CORE_KOTOR2_DIR)
 CLOUDSAVES_DIR = Path(_CORE_CLOUDSAVES_DIR)
 PRESETS: dict[str, str] = {
@@ -117,18 +159,22 @@ class AreaSectorMap:
         self.map_calib: dict[str, float] = dict(data.get("map_calib", {}))
         self.pois: list[dict[str, Any]] = list(data.get("pois", []))
         self.waypoints: list[dict[str, Any]] = list(data.get("waypoints", []))
+        _ensure_poi_keys(self.module, self.pois)
+        _ensure_poi_keys(self.module, self.waypoints)
         self.pc_initial: dict[str, Any] = dict(data.get("pc", {}))
         self.fine_grid: dict[str, Any] | None = data.get("fine_grid")
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_MAP_JSON) -> "AreaSectorMap":
-        return cls(json.loads(path.read_text(encoding="utf-8")))
+    def load(cls, path: Path | None = None) -> "AreaSectorMap":
+        target_path = Path(path) if path is not None else get_default_map_json()
+        return cls(json.loads(target_path.read_text(encoding="utf-8")))
 
-    def save(self, path: Path = DEFAULT_MAP_JSON) -> Path:
+    def save(self, path: Path | None = None) -> Path:
+        target_path = Path(path) if path is not None else get_default_map_json()
         self.data["fine_grid"] = self.fine_grid
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        return path
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return target_path
 
     # --- Projections Monde (X, Y) <-> Carte UV [0..1] <-> Secteurs ---
 
@@ -191,6 +237,7 @@ class AreaSectorMap:
         x: float | None = None,
         y: float | None = None,
         from_xy: tuple[float, float] | None = None,
+        exclude_keys: set[str] | list[str] | None = None,
     ) -> dict[str, Any]:
         if x is not None and y is not None:
             wx, wy = float(x), float(y)
@@ -200,39 +247,78 @@ class AreaSectorMap:
                 "x": wx,
                 "y": wy,
                 "sector": self.world_to_sector(wx, wy),
+                "substituted": False,
+                "ambiguous_candidates": [],
             }
 
         if not target:
             raise ValueError("Cible de navigation manquante (fournir target ou x/y).")
 
         q = target.strip()
-        try:
-            col, row = parse_sector_code(q)
-            if 0 <= col < self.grid_cols and 0 <= row < self.grid_rows:
-                sec_code = format_sector_code(col, row)
-                in_sec = [p for p in (self.pois + self.waypoints) if p.get("sector") == sec_code]
-                if in_sec:
-                    cx, cy = self.sector_center_world(sec_code)
-                    best = min(in_sec, key=lambda p: math.hypot(p["x"] - cx, p["y"] - cy))
-                    return {
-                        "label": f"Secteur {sec_code} ({best.get('tag') or 'wp'})",
-                        "kind": "sector",
-                        "x": float(best["x"]),
-                        "y": float(best["y"]),
-                        "sector": sec_code,
-                    }
-                wx, wy = self.sector_center_world(sec_code)
-                return {
-                    "label": f"Secteur {sec_code}",
-                    "kind": "sector",
-                    "x": wx,
-                    "y": wy,
-                    "sector": sec_code,
-                }
-        except ValueError:
-            pass
-
         ql = q.lower()
+        excluded = {str(k).strip().lower() for k in (exclude_keys or ()) if str(k).strip()}
+        all_entries = [
+            p for p in (self.pois + self.waypoints)
+            if str(p.get("poi_key", "")).lower() not in excluded
+        ]
+
+        # 0. Correspondance directe par cle d'instance stable `poi_key`
+        for p in all_entries:
+            pkey = str(p.get("poi_key", ""))
+            if pkey and pkey.lower() == ql:
+                return {
+                    "label": f"{p.get('tag') or p.get('name')} [{p.get('sector')}]",
+                    "kind": str(p.get("kind", "poi")),
+                    "tag": str(p.get("tag", "")),
+                    "poi_key": pkey,
+                    "x": float(p["x"]),
+                    "y": float(p["y"]),
+                    "sector": str(p.get("sector", "")),
+                    "substituted": False,
+                    "ambiguous_candidates": [],
+                }
+
+        def _try_sector(code: str, preferred_kinds: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+            try:
+                col, row = parse_sector_code(code)
+            except ValueError:
+                return None
+            if not (0 <= col < self.grid_cols and 0 <= row < self.grid_rows):
+                return None
+            sec_code = format_sector_code(col, row)
+            in_sec = [p for p in all_entries if p.get("sector") == sec_code]
+            if preferred_kinds:
+                typed_in_sec = [p for p in in_sec if str(p.get("kind", "")).lower() in preferred_kinds]
+                if typed_in_sec:
+                    in_sec = typed_in_sec
+            if in_sec:
+                cx, cy = self.sector_center_world(sec_code)
+                best = min(in_sec, key=lambda p: math.hypot(p["x"] - cx, p["y"] - cy))
+                return {
+                    "label": f"Secteur {sec_code} ({best.get('tag') or 'wp'})",
+                    "kind": "sector",
+                    "poi_key": str(best.get("poi_key", "")),
+                    "x": float(best["x"]),
+                    "y": float(best["y"]),
+                    "sector": sec_code,
+                    "substituted": False,
+                    "ambiguous_candidates": [],
+                }
+            wx, wy = self.sector_center_world(sec_code)
+            return {
+                "label": f"Secteur {sec_code}",
+                "kind": "sector",
+                "x": wx,
+                "y": wy,
+                "sector": sec_code,
+                "substituted": False,
+                "ambiguous_candidates": [],
+            }
+
+        sec_direct = _try_sector(q)
+        if sec_direct is not None:
+            return sec_direct
+
         aliases: dict[str, tuple[str, ...]] = {
             "etabli": ("workbench",),
             "workbench": ("workbench",),
@@ -245,22 +331,90 @@ class AreaSectorMap:
             "door": ("door",),
             "terminal": ("terminal",),
             "console": ("terminal",),
+            "container": ("container",),
+            "coffre": ("container",),
+            "loot": ("container",),
+            "waypoint": ("waypoint", "map_note"),
+            "transition": ("transition",),
             "sortie": ("transition", "door"),
             "exit": ("transition", "door"),
         }
-        wanted_kinds = aliases.get(ql)
 
         candidates: list[dict[str, Any]] = []
-        for p in self.pois + self.waypoints:
-            tag = str(p.get("tag", "")).lower()
-            name = str(p.get("name", "")).lower()
-            kind = str(p.get("kind", "")).lower()
-            if wanted_kinds and kind in wanted_kinds:
-                candidates.append(p)
-            elif ql == tag or ql == name:
-                candidates.append(p)
-            elif ql in tag or (name and ql in name):
-                candidates.append(p)
+        substituted = False
+        if ":" in q:
+            raw_prefix, raw_sub = q.split(":", 1)
+            prefix = raw_prefix.strip().lower()
+            sub = raw_sub.strip()
+            sub_low = sub.lower()
+            prefix_kinds = aliases.get(prefix)
+
+            if sub:
+                sec_sub = _try_sector(sub, preferred_kinds=prefix_kinds)
+                if sec_sub is not None:
+                    return sec_sub
+
+                exact_typed: list[dict[str, Any]] = []
+                partial_typed: list[dict[str, Any]] = []
+                exact_any: list[dict[str, Any]] = []
+                partial_any: list[dict[str, Any]] = []
+                for p in all_entries:
+                    tag = str(p.get("tag", "")).lower()
+                    name = str(p.get("name", "")).lower()
+                    kind = str(p.get("kind", "")).lower()
+                    is_exact = sub_low == tag or (bool(name) and sub_low == name)
+                    is_partial = (not is_exact) and (sub_low in tag or (bool(name) and sub_low in name))
+                    if not (is_exact or is_partial):
+                        continue
+                    if prefix_kinds:
+                        if kind in prefix_kinds:
+                            if is_exact:
+                                exact_typed.append(p)
+                            else:
+                                partial_typed.append(p)
+                    else:
+                        if is_exact:
+                            exact_any.append(p)
+                        else:
+                            partial_any.append(p)
+
+                if prefix_kinds:
+                    if exact_typed:
+                        candidates = exact_typed
+                    elif partial_typed:
+                        candidates = partial_typed
+                        substituted = True
+                else:
+                    if exact_any:
+                        candidates = exact_any
+                    elif partial_any:
+                        candidates = partial_any
+                        substituted = True
+
+            if not candidates and prefix_kinds:
+                # Repli strict sur le type demande si sub_tag est hallucine (jamais un autre type)
+                candidates = [p for p in all_entries if str(p.get("kind", "")).lower() in prefix_kinds]
+                if candidates and sub:
+                    substituted = True
+        else:
+            wanted_kinds = aliases.get(ql)
+            if wanted_kinds:
+                candidates = [p for p in all_entries if str(p.get("kind", "")).lower() in wanted_kinds]
+            else:
+                exact_any = []
+                partial_any = []
+                for p in all_entries:
+                    tag = str(p.get("tag", "")).lower()
+                    name = str(p.get("name", "")).lower()
+                    if ql == tag or (bool(name) and ql == name):
+                        exact_any.append(p)
+                    elif ql in tag or (bool(name) and ql in name):
+                        partial_any.append(p)
+                if exact_any:
+                    candidates = exact_any
+                elif partial_any:
+                    candidates = partial_any
+                    substituted = True
 
         if not candidates:
             raise ValueError(
@@ -276,13 +430,22 @@ class AreaSectorMap:
         else:
             chosen = candidates[0]
 
+        ambiguous_candidates = [
+            str(c.get("poi_key", ""))
+            for c in candidates
+            if c is not chosen and c.get("poi_key")
+        ]
+
         return {
             "label": f"{chosen.get('tag') or chosen.get('name')} [{chosen.get('sector')}]",
             "kind": str(chosen.get("kind", "poi")),
             "tag": str(chosen.get("tag", "")),
+            "poi_key": str(chosen.get("poi_key", "")),
             "x": float(chosen["x"]),
             "y": float(chosen["y"]),
             "sector": str(chosen.get("sector", "")),
+            "substituted": substituted,
+            "ambiguous_candidates": ambiguous_candidates,
         }
 
     # --- Calibration visuelle optionnelle depuis une capture 1024x768 de l'écran Carte (M) ---
@@ -541,6 +704,12 @@ class AreaSectorMap:
                 grouped.append(p)
         grouped.extend(enemy_by_sec.values())
 
+        # Compter les homonymes (kind, tag) pour afficher la cle d'instance si ambiguite
+        tag_counts: dict[tuple[str, str], int] = {}
+        for p in grouped:
+            tk = (str(p.get("kind", "")).lower(), str(p.get("tag") or p.get("name") or "poi").lower())
+            tag_counts[tk] = tag_counts.get(tk, 0) + 1
+
         enriched: list[tuple[float, str]] = []
         for p in grouped:
             dx = float(p["x"]) - px
@@ -558,6 +727,8 @@ class AreaSectorMap:
                 rel_dir = f"DERRIÈRE ({rel_deg:+.0f}°)"
 
             tag = str(p.get("tag") or p.get("name") or "poi")
+            tk = (str(p.get("kind", "")).lower(), tag.lower())
+            key_hint = f" (key={p['poi_key']})" if tag_counts.get(tk, 0) > 1 and p.get("poi_key") else ""
             cnt = int(p.get("count", 1))
             cnt_s = f" x{cnt}" if cnt > 1 else ""
             extra = ""
@@ -568,7 +739,7 @@ class AreaSectorMap:
             enriched.append(
                 (
                     dist,
-                    f"  • [{p.get('sector')}] {p.get('kind')}:{tag}{cnt_s}{extra} — {dist:.1f}m ({rel_dir})",
+                    f"  • [{p.get('sector')}] {p.get('kind')}:{tag}{cnt_s}{key_hint}{extra} — {dist:.1f}m ({rel_dir})",
                 )
             )
 
@@ -816,6 +987,8 @@ def _build_area_map_from_roots(
                 entry["conversation"] = conversation
             pois.append(entry)
 
+    _ensure_poi_keys(module_name.lower(), pois)
+    _ensure_poi_keys(module_name.lower(), waypoints)
     temp_map.pois = pois
     temp_map.waypoints = waypoints
     temp_map.data["pois"] = pois
@@ -828,7 +1001,7 @@ def extract_area_map_from_save(
     save_dir: Path,
     *,
     module_override: str | None = None,
-    out_json: Path | None = DEFAULT_MAP_JSON,
+    out_json: Path | None = _DEFAULT_MAP_SENTINEL,
 ) -> AreaSectorMap:
     """Extrait la carte sectorisée complète du module actif d'une sauvegarde KotOR 2."""
     ensure_pykotor_path()
@@ -880,7 +1053,8 @@ def extract_area_map_from_save(
         source=f"save:{save_dir.name}",
     )
     if out_json is not None:
-        amap.save(Path(out_json))
+        resolved_out = get_default_map_json() if out_json is _DEFAULT_MAP_SENTINEL else Path(out_json)
+        amap.save(resolved_out)
     return amap
 
 
@@ -888,7 +1062,7 @@ def extract_from_installation(
     module_name: str,
     kotor2_dir: Path | str | None = None,
     save_path: Path | str | None = None,
-    map_out: Path | str | None = DEFAULT_MAP_JSON,
+    map_out: Path | str | None = _DEFAULT_MAP_SENTINEL,
 ) -> AreaSectorMap:
     """Charge `.are` et `.git` directement depuis l'installation KotOR 2 (`Modules/<mod>.rim` et `_s.rim`).
 
@@ -1050,7 +1224,8 @@ def extract_from_installation(
         source=src_label,
     )
     if map_out is not None:
-        amap.save(Path(map_out))
+        resolved_out = get_default_map_json() if map_out is _DEFAULT_MAP_SENTINEL else Path(map_out)
+        amap.save(resolved_out)
     return amap
 
 

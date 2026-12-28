@@ -8,7 +8,7 @@ Pour préserver la RAM et la VRAM, un seul agent Mistral s'exécute à la fois, 
 
 Les échanges entre nids passent exclusivement par des rapports Markdown + JSON (`logs/sessions/<session_id>/reports/XXXX_<from>_to_<to>.md`), reflétés dans `logs/runtime/latest_report.md` et `logs/runtime/relay_status.json`.
 
-## Les 9 nids
+## Les 9 nids du relais Mistral (`ALL_NESTS`)
 
 | Nid | Rôle |
 | --- | --- |
@@ -22,8 +22,18 @@ Les échanges entre nids passent exclusivement par des rapports Markdown + JSON 
 | `Navigation` | Spécialiste modules, cartes, transitions de zones et déblocage de déplacements |
 | `Dialogues-Quetes` | Spécialiste journaux de quêtes, dialogues, alignement et influence |
 
-## Prérequis & Services
+## Les 2 nids Trieste de support et d'ingénierie (`SUPPORT_NESTS`)
 
+Ces deux nids ne sont pas invoqués dans la boucle de relais Mistral pendant le jeu ; ils structurent la maintenance et l'observabilité du projet sur le canevas Trieste :
+
+| Nid | Rôle |
+| --- | --- |
+| `Pilote-Moteur` | Pilote bas niveau Windows/DirectInput (`driver/`), serveur `:8081`, calibration UI `1024x768`, walkmesh PyKotor et `telemetry_dev` v3 |
+| `Observabilite-Logs` | Audit/rotation des journaux de sessions (`log_maintenance.py`), intégrité des mémoires Mistral et tableau de bord web Trieste (`nests/Observabilite-Logs/app/index.html`) |
+
+## Prérequis, Chemins Configurables & Services
+
+- Chemins surchargeables par variables d'environnement (`core/paths.py`) : `KOTOR2_DIR`, `KOTOR2_EXE`, `KOTOR2_CLOUDSAVES_DIR`, `BASALT_DIR`, `BASALT_EXE`, `BASALT_MODEL_PATH`, `BASALT_CONFIG_PATH`, `BASALT_URL`, `KOTOR2_DRIVER_URL`, `D20_REFERENCE_REPO`, `D20_VENV_SITE_PACKAGES`, `KOTOR2_AREA_MAP_PATH`, `KOTOR2_LOGS_DIR`.
 - Lancer Basalt : `start_basalt_autoplay.bat` (utilise `config/basalt_autoplay.json` sur `http://127.0.0.1:8080`).
 - Lancer le driver KotOR 2 : `start_driver_server.bat` (écoute sur `http://127.0.0.1:8081`).
 
@@ -31,11 +41,17 @@ Les échanges entre nids passent exclusivement par des rapports Markdown + JSON 
 
 À tout moment (le jeu KotOR 2 peut avoir le focus), un appui sur **F12** ou **Pause/Attn** est intercepté par le pilote `:8081` :
 
-1. toute injection clavier/souris est bloquée immédiatement (`HTTP 423`) ;
-2. l'action en cours est abandonnée, les touches restées enfoncées sont relâchées et le jeu est remis en pause ;
-3. la session en cours se termine proprement (`status: "STOPPED_BY_USER"`). Basalt et le jeu restent ouverts.
+1. Le pilote bloque les commandes de jeu et renvoie `HTTP 423` pour les entrées interrompues.
+2. Il relâche les touches. Si la télémétrie confirme un HUD contrôlable et un jeu en cours, il tente une seule mise en pause. Le résultat figure dans `stop_finalize` sur `/health`.
+3. Le relais rend `STOPPED_BY_USER`. Basalt et le jeu restent ouverts.
 
-Équivalents : bouton Stop du tableau de bord, ou `python -B autoplay.py stop`. Le pilote se réarme automatiquement au prochain `run` / `new-game` (`POST :8081/resume`). Le pilote doit tourner (`start_driver_server.bat` / `launch_all.bat`) pour que les touches soient surveillées.
+Le bouton Stop du tableau de bord et `python -B autoplay.py stop` demandent aussi l’arrêt. Le signal persiste jusqu’au réarmement d’une nouvelle session réelle. Une simulation ne le retire jamais.
+
+Le lancement de `run` et `new-game` vérifie le bureau interactif et la surveillance F12/Pause. Un seul lancement réel peut détenir `active_campaign.lock`, même entre deux tours du relais. Une reprise refusée par le pilote interrompt le lancement. L’option explicite `--allow-local-driver` autorise le fonctionnement sans cette surveillance. Redémarrer le pilote après une mise à jour de ses modules.
+
+## Tests isolés
+
+Depuis la racine du dépôt, dans un nouveau processus Python, exécuter `python -B -m unittest discover -s tests -v`. Les tests placent les journaux, les verrous, le signal d’arrêt et la carte temporaire dans un espace privé transmis aux sous-processus. Les simulations d’écriture utilisent des sauvegardes fictives. Certains tests de lecture nécessitent l’installation locale du jeu et PyKotor.
 
 ## Commandes `autoplay.py`
 

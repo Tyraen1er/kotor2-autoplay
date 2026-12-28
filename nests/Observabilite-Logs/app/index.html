@@ -24,7 +24,7 @@
       background: var(--bg);
       color: var(--text);
       display: grid;
-      grid-template-columns: 310px 1fr;
+      grid-template-columns: 320px 1fr;
       height: 100vh;
       overflow: hidden;
     }
@@ -52,7 +52,8 @@
     }
     .toolbar {
       display: flex;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px;
       padding: 10px 12px;
       border-bottom: 1px solid var(--border);
     }
@@ -61,12 +62,13 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 6px 10px;
-      font-size: 12px;
+      padding: 6px 9px;
+      font-size: 11.5px;
       cursor: pointer;
     }
     button:hover { border-color: var(--accent); color: var(--accent); }
     button.primary { border-color: var(--gold); color: var(--gold); }
+    button:disabled { opacity: 0.55; cursor: wait; }
     .session-list {
       flex: 1;
       overflow-y: auto;
@@ -79,6 +81,7 @@
       margin-bottom: 4px;
       cursor: pointer;
       font-size: 12px;
+      word-break: break-all;
     }
     .session-item:hover { background: var(--panel-2); }
     .session-item.active {
@@ -96,13 +99,18 @@
     .b-relay { background: #193c34; color: var(--accent); }
     .b-chargen { background: #3b3118; color: var(--gold); }
     .b-sondeur { background: #262542; color: #b5b2ff; }
+    .b-levelup { background: #1d3545; color: #7cd4ff; }
+    .b-test { background: #3b1d24; color: var(--danger); }
+    .b-ok { background: #173d2c; color: var(--ok); }
+    .b-warn { background: #3b3118; color: var(--gold); }
+    .b-err { background: #3b1d24; color: var(--danger); }
     main {
       overflow-y: auto;
       padding: 18px 22px;
     }
     .cards {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 12px;
       margin-bottom: 18px;
     }
@@ -112,16 +120,23 @@
       border-radius: 8px;
       padding: 12px 14px;
     }
+    .card.clickable { cursor: pointer; }
+    .card.clickable:hover { border-color: var(--accent); }
     .card h3 {
       margin: 0 0 6px 0;
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted);
       text-transform: uppercase;
     }
     .card .val {
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 600;
       color: var(--text);
+    }
+    .card .sub {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
     }
     .section {
       background: var(--panel);
@@ -165,6 +180,20 @@
       overflow-x: auto;
       font-size: 11.5px;
       color: #cce5dc;
+      white-space: pre-wrap;
+    }
+    details {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+    }
+    summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent);
     }
   </style>
 </head>
@@ -176,7 +205,9 @@
     </header>
     <div class="toolbar">
       <button id="btn-refresh">Actualiser</button>
-      <button id="btn-prune" class="primary" title="Supprime les artefacts de tests unitaires">Nettoyer tests</button>
+      <button id="btn-memories" title="Inspecter ui_knowledge.json et tactics_memory.json">Memoires</button>
+      <button id="btn-clean-tests" class="primary" title="Apercu puis suppression des artefacts de tests uniquement">Nettoyer tests</button>
+      <button id="btn-clean-runtime" title="Purger les evenements test_* de relay_status.json">Nettoyer relay_status</button>
     </div>
     <div id="session-list" class="session-list">Chargement...</div>
   </aside>
@@ -185,13 +216,14 @@
     <div id="session-view">
       <div class="section">
         <h2>Selectionne une session a gauche</h2>
-        <p class="meta">Les campagnes relais, creations de personnage et sondes d'interface s'affichent ici avec leurs captures.</p>
+        <p class="meta">Les campagnes relais, creations de personnage, sondes d'interface et memoires Mistral s'affichent ici.</p>
       </div>
     </div>
   </main>
 
   <script>
     const PROJ = "/.trieste/project";
+    let cachedRuntime = { relay: null, uiKnow: null, tactics: null };
 
     async function readText(relPath) {
       const r = await fetch(`${PROJ}/${relPath}`);
@@ -216,10 +248,46 @@
       return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
 
+    function isTestRelayEvent(ev) {
+      if (!ev || typeof ev !== "object") return false;
+      const sid = String(ev.session_id || "");
+      const inc = String(ev.incident_id || "");
+      const rp = String(ev.report_path || "").replace(/\\/g, "/");
+      return sid.startsWith("test_") || inc.startsWith("test_") || rp.includes("/sessions/test_");
+    }
+
     function sessionKind(name) {
+      if (name.startsWith("test_")) return { label: "TEST", cls: "b-test" };
       if (name.includes("_step")) return { label: "SONDEUR", cls: "b-sondeur" };
+      if (name.startsWith("levelup_")) return { label: "LEVELUP", cls: "b-levelup" };
       if (name.startsWith("chargen_")) return { label: "CHARGEN", cls: "b-chargen" };
       return { label: "CAMPAGNE", cls: "b-relay" };
+    }
+
+    function countCombatLessons(tactics) {
+      const lessons = tactics?.combat_lessons;
+      if (Array.isArray(lessons)) return lessons.length;
+      if (lessons && typeof lessons === "object") return Object.keys(lessons).length;
+      return 0;
+    }
+
+    function tacticOutcome(entry) {
+      const raw = String(entry?.outcome || entry?.status || "").trim().toLowerCase();
+      return ["pending", "verified", "failed"].includes(raw) ? raw : "unknown";
+    }
+
+    async function callAction(payload) {
+      const r = await fetch("/.trieste/actions/prune_logs", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      const txt = await r.text();
+      let data = null;
+      try { data = JSON.parse(txt); } catch { data = { ok: false, error: txt }; }
+      if (!r.ok || data?.ok === false) {
+        throw new Error(data?.error || txt || `HTTP ${r.status}`);
+      }
+      return data;
     }
 
     async function loadRuntimeCards() {
@@ -228,17 +296,105 @@
         readJson("logs/runtime/ui_knowledge.json"),
         readJson("logs/runtime/tactics_memory.json")
       ]);
-      const uiCount = Array.isArray(uiKnow?.entries) ? uiKnow.entries.length : 0;
-      const tacCount = Array.isArray(tactics?.entries) ? tactics.entries.length : 0;
-      const lessonsCount = Array.isArray(tactics?.combat_lessons) ? tactics.combat_lessons.length : 0;
+      cachedRuntime = { relay, uiKnow, tactics };
+
+      const uiEntries = Array.isArray(uiKnow?.entries) ? uiKnow.entries : [];
+      const badSigs = uiEntries.filter(e => !Array.isArray(e?.sig) || e.sig.length !== 768).length;
+
+      const tacEntries = Array.isArray(tactics?.entries) ? tactics.entries : [];
+      const outcomeCounts = { verified: 0, failed: 0, pending: 0, unknown: 0 };
+      tacEntries.forEach(e => { outcomeCounts[tacticOutcome(e)]++; });
+      const lessonsCount = countCombatLessons(tactics);
+
+      const allEvents = Array.isArray(relay?.events) ? relay.events : [];
+      const liveEvents = allEvents.filter(ev => !isTestRelayEvent(ev));
+      const testEventsCount = allEvents.length - liveEvents.length;
+      const latestHop = liveEvents.length ? liveEvents[liveEvents.length - 1] : relay?.last_hop || null;
+
       const activeAgent = relay?.active_agent || "Aucun (au repos)";
-      const lastHop = relay?.last_hop ? `#${relay.last_hop.seq} ${relay.last_hop.from_nest} -> ${relay.last_hop.to_nest} (${relay.last_hop.status})` : "—";
+      const lastHopTxt = latestHop
+        ? `#${latestHop.seq} ${latestHop.from_nest} -> ${latestHop.to_nest} (${latestHop.status})`
+        : "—";
+      const mem = relay?.memory;
+      const hwTxt = mem
+        ? `VRAM ${mem.vram_used_mib ?? "?"}/${mem.vram_total_mib ?? "?"} MiB · RAM ${mem.ram_load_pct ?? "?"}%`
+        : "Telemetrie materielle indisponible";
 
       document.getElementById("runtime-cards").innerHTML = `
-        <div class="card"><h3>Agent Mistral actif</h3><div class="val">${esc(activeAgent)}</div></div>
-        <div class="card"><h3>Dernier relais</h3><div class="val" style="font-size:13px">${esc(lastHop)}</div></div>
-        <div class="card"><h3>Memoire UI (Sondeur)</h3><div class="val">${uiCount} ecran(s)</div></div>
-        <div class="card"><h3>Memoire Tactique</h3><div class="val">${tacCount} tactique(s) / ${lessonsCount} lecon(s)</div></div>
+        <div class="card">
+          <h3>Agent Mistral actif</h3>
+          <div class="val">${esc(activeAgent)}</div>
+          <div class="sub">${esc(hwTxt)}</div>
+        </div>
+        <div class="card">
+          <h3>Dernier relais (live)</h3>
+          <div class="val" style="font-size:13px">${esc(lastHopTxt)}</div>
+          <div class="sub">${liveEvents.length} live${testEventsCount ? ` · ${testEventsCount} test_*` : ""}</div>
+        </div>
+        <div class="card clickable" id="card-ui" title="Cliquer pour inspecter ui_knowledge.json">
+          <h3>Memoire UI (Sondeur)</h3>
+          <div class="val">${uiEntries.length} ecran(s)</div>
+          <div class="sub">${badSigs ? `${badSigs} sig invalide(s)` : "signatures 32x24 OK"}</div>
+        </div>
+        <div class="card clickable" id="card-tactics" title="Cliquer pour inspecter tactics_memory.json">
+          <h3>Memoire Tactique</h3>
+          <div class="val">${tacEntries.length} tactique(s) / ${lessonsCount} lecon(s)</div>
+          <div class="sub">${outcomeCounts.verified} verified · ${outcomeCounts.failed} failed · ${outcomeCounts.pending} pending${outcomeCounts.unknown ? ` · ${outcomeCounts.unknown} unknown` : ""}</div>
+        </div>
+      `;
+
+      document.getElementById("card-ui")?.addEventListener("click", renderMemoriesView);
+      document.getElementById("card-tactics")?.addEventListener("click", renderMemoriesView);
+    }
+
+    function renderMemoriesView() {
+      const { uiKnow, tactics } = cachedRuntime;
+      const uiEntries = Array.isArray(uiKnow?.entries) ? uiKnow.entries : [];
+      const tacEntries = Array.isArray(tactics?.entries) ? tactics.entries : [];
+      const lessonsRaw = tactics?.combat_lessons;
+      const lessonsList = Array.isArray(lessonsRaw)
+        ? lessonsRaw.map((v, i) => [String(i), v])
+        : (lessonsRaw && typeof lessonsRaw === "object" ? Object.entries(lessonsRaw) : []);
+
+      const view = document.getElementById("session-view");
+      view.innerHTML = `
+        <div class="section">
+          <h2>Memoire UI — ui_knowledge.json (${uiEntries.length} ecran(s))</h2>
+          ${uiEntries.length ? uiEntries.map(e => {
+            const sigLen = Array.isArray(e.sig) ? e.sig.length : 0;
+            const sigOk = sigLen === 768;
+            const keys = Array.isArray(e.keys) ? e.keys : [];
+            return `<div class="event-row ${sigOk && !e.stale ? "ok" : "err"}">
+              <div class="meta">
+                <strong>${esc(e.id)}</strong> · sig=${sigLen}${sigOk ? " (OK)" : " (INVALIDE)"} · probes=${esc(e.probes ?? 0)} · failures=${esc(e.failures ?? 0)} · stale=${esc(Boolean(e.stale))} · maj ${esc(e.updated_at || "—")}
+              </div>
+              ${keys.length ? keys.map(k => `<div><code>${esc(k.key)}</code> (x${esc(k.confirmations ?? 1)}) : ${esc(k.effect)}</div>`).join("") : `<div class="meta">Aucune touche enregistree</div>`}
+            </div>`;
+          }).join("") : `<p class="meta">Aucun ecran enregistre.</p>`}
+        </div>
+        <div class="section">
+          <h2>Memoire Tactique — tactics_memory.json (${tacEntries.length} tactique(s))</h2>
+          ${tacEntries.length ? tacEntries.map(e => {
+            const out = tacticOutcome(e);
+            const rowCls = out === "verified" ? "ok" : (out === "failed" ? "err" : "warn");
+            const badgeCls = out === "verified" ? "b-ok" : (out === "failed" ? "b-err" : "b-warn");
+            return `<div class="event-row ${rowCls}">
+              <div class="meta">
+                <span class="badge ${badgeCls}">${esc(out.toUpperCase())}</span>
+                <strong>${esc(e.signature || e.module)}</strong> · hits=${esc(e.hits ?? 0)} · ok=${esc(e.success_count ?? 0)} / fail=${esc(e.fail_count ?? 0)} · ${esc(e.updated_at || "—")}
+              </div>
+              <div><strong>Motif :</strong> ${esc(e.reason)}</div>
+              ${e.last_outcome_note ? `<div class="meta">Note : ${esc(e.last_outcome_note)}</div>` : ""}
+              <pre>${esc(e.directive || "")}</pre>
+            </div>`;
+          }).join("") : `<p class="meta">Aucune tactique enregistree.</p>`}
+        </div>
+        <div class="section">
+          <h2>Lecons de combat (${lessonsList.length})</h2>
+          ${lessonsList.length
+            ? lessonsList.map(([k, v]) => `<div class="event-row ok"><div class="meta"><strong>${esc(k)}</strong></div><pre>${esc(typeof v === "string" ? v : JSON.stringify(v, null, 2))}</pre></div>`).join("")
+            : `<p class="meta">Aucune lecon de combat enregistree.</p>`}
+        </div>
       `;
     }
 
@@ -250,20 +406,30 @@
         listEl.innerHTML = `<p class="meta">Autorise la lecture du projet dans la barre Trieste puis clique Actualiser.</p>`;
         return;
       }
-      const folders = dir.entries
-        .filter(e => e.type === "directory" && !e.name.startsWith("test_"))
+      const allDirs = dir.entries
+        .filter(e => e.type === "directory")
         .sort((a, b) => (b.modified || 0) - (a.modified || 0) || b.name.localeCompare(a.name));
 
-      if (!folders.length) {
+      const liveDirs = allDirs.filter(e => !e.name.startsWith("test_"));
+      const testDirs = allDirs.filter(e => e.name.startsWith("test_"));
+
+      if (!allDirs.length) {
         listEl.innerHTML = `<p class="meta">Aucune session disponible.</p>`;
         return;
       }
-      listEl.innerHTML = folders.map(f => {
+
+      const renderItems = items => items.map(f => {
         const k = sessionKind(f.name);
         return `<div class="session-item" data-name="${esc(f.name)}">
           <span class="badge ${k.cls}">${k.label}</span>${esc(f.name)}
         </div>`;
       }).join("");
+
+      listEl.innerHTML = `
+        <div class="meta" style="padding:4px 6px;">Sessions reelles (${liveDirs.length})</div>
+        ${renderItems(liveDirs)}
+        ${testDirs.length ? `<div class="meta" style="padding:8px 6px 4px;">Artefacts test_* (${testDirs.length})</div>${renderItems(testDirs)}` : ""}
+      `;
 
       listEl.querySelectorAll(".session-item").forEach(el => {
         el.addEventListener("click", () => {
@@ -272,7 +438,18 @@
           openSession(el.dataset.name);
         });
       });
-      listEl.firstElementChild?.click();
+      listEl.querySelector(".session-item")?.click();
+    }
+
+    function renderSondeurRows(evs) {
+      return evs.map(e => {
+        const cls = e.event === "resolved" ? "ok" : (e.event === "end" && e.status === "BUDGET" ? "err" : "warn");
+        const body = e.effect || e.thought || (e.change ? `${e.change.changed_cells} zones, ${e.change.diff_pct}%` : (e.screen_id ? `ecran ${e.screen_id}${e.new ? " (nouveau)" : ""}` : JSON.stringify(e)));
+        return `<div class="event-row ${cls}">
+          <div class="meta">${esc(e.ts)} · <strong>${esc(e.event)}</strong>${e.status ? ` [${esc(e.status)}]` : ""}</div>
+          <div>${esc(e.key ? `touche ${e.key} : ` : "")}${esc(body)}</div>
+        </div>`;
+      }).join("");
     }
 
     async function openSession(name) {
@@ -284,10 +461,7 @@
         const evs = parseJsonl(await readText(`${base}/sondeur.jsonl`));
         view.innerHTML = `<div class="section">
           <h2>Sondeur — ${esc(name)} (${evs.length} evenements)</h2>
-          ${evs.map(e => `<div class="event-row ${e.event === 'resolved' ? 'ok' : 'warn'}">
-            <div class="meta">${esc(e.ts)} · <strong>${esc(e.event)}</strong></div>
-            <div>${esc(e.key ? `touche ${e.key} : ` : "")}${esc(e.effect || e.thought || (e.change ? `${e.change.changed_cells} zones, ${e.change.diff_pct}%` : JSON.stringify(e)))}</div>
-          </div>`).join("")}
+          ${renderSondeurRows(evs)}
         </div>`;
         return;
       }
@@ -319,21 +493,29 @@
       }
 
       // Session de campagne relais
-      const [tlTxt, paTxt, autoSave, explore, shotsDir] = await Promise.all([
+      const [tlTxt, paTxt, sondeurTxt, autoSave, explore, shotsDir, reportsDir] = await Promise.all([
         readText(`${base}/timeline.jsonl`),
         readText(`${base}/player_actions.jsonl`),
+        readText(`${base}/sondeur.jsonl`),
         readJson(`${base}/autosave_state.json`),
         readJson(`${base}/exploration_tracker.json`),
-        readJson(`${base}/shots`)
+        readJson(`${base}/shots`),
+        readJson(`${base}/reports`)
       ]);
       const tl = parseJsonl(tlTxt).filter(e => e.event === "agent_end");
-      const pa = parseJsonl(paTxt).filter(e => ["decision", "stuck", "stop"].includes(e.type));
+      const pa = parseJsonl(paTxt).filter(e => ["decision", "action_error", "stuck", "stop"].includes(e.type));
+      const sondeurEvs = parseJsonl(sondeurTxt);
       const shots = (shotsDir?.entries || []).filter(e => e.type === "file" && e.name.endsWith(".png"));
+      const reports = (reportsDir?.entries || [])
+        .filter(e => e.type === "file" && e.name.endsWith(".md"))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      const actionErrCount = pa.filter(e => e.type === "action_error").length;
 
       view.innerHTML = `
         <div class="section">
           <h2>Campagne — ${esc(name)}</h2>
-          <p>Relais : <strong>${tl.length}</strong> · Sauvegardes auto : <strong>${esc(autoSave?.save_count ?? 0)}</strong> · Secteurs visites : <strong>${esc(JSON.stringify(explore?.visited_sectors || {}))}</strong></p>
+          <p>Relais : <strong>${tl.length}</strong> · Erreurs d'action : <strong>${actionErrCount}</strong> · Sauvegardes auto : <strong>${esc(autoSave?.save_count ?? 0)}</strong> · Secteurs visites : <strong>${esc(JSON.stringify(explore?.visited_sectors || {}))}</strong></p>
           ${Array.isArray(autoSave?.history) && autoSave.history.length ? `<pre>${esc(autoSave.history.map(s => `${s.display_name} — ${s.reason} (${s.timestamp})`).join("\n"))}</pre>` : ""}
         </div>
         ${shots.length ? `<div class="section">
@@ -349,35 +531,101 @@
             <div><strong>${esc(e.nest)}</strong> &rarr; <strong>${esc(e.detail?.to_nest)}</strong> [${esc(e.detail?.status)}]</div>
           </div>`).join("")}
         </div>
+        ${reports.length ? `<div class="section">
+          <h2>Rapports de relais (${reports.length})</h2>
+          ${reports.map(rep => `<details data-report="${esc(`${base}/reports/${rep.name}`)}">
+            <summary>${esc(rep.name)}</summary>
+            <div class="report-body meta">Cliquer pour charger le rapport...</div>
+          </details>`).join("")}
+        </div>` : ""}
         <div class="section">
-          <h2>Decisions &amp; alertes du Joueur (${pa.length})</h2>
-          ${pa.map(e => `<div class="event-row ${e.type === 'stuck' ? 'err' : 'warn'}">
-            <div class="meta">Relais #${esc(e.hop)} · Pas ${esc(e.step)} · <strong>${esc(e.type)}</strong> · mode=${esc(e.ui_mode)} ${e.backend_s ? `(${e.backend_s}s)` : ""}</div>
-            <div>${esc(e.thought || e.trigger || "")}</div>
-            ${Array.isArray(e.actions) ? `<div class="meta">Actions : ${esc(e.actions.map(a => `${a.action}(${JSON.stringify(a.args || {})})`).join(", "))}</div>` : ""}
-          </div>`).join("")}
+          <h2>Decisions, erreurs &amp; alertes du Joueur (${pa.length})</h2>
+          ${pa.map(e => {
+            const cls = (e.type === "stuck" || e.type === "action_error") ? "err" : "warn";
+            const msg = e.type === "action_error"
+              ? `Erreur ${e.action || "action"} : ${e.error || ""}`
+              : (e.thought || e.trigger || "");
+            return `<div class="event-row ${cls}">
+              <div class="meta">${esc(e.ts || "")} · Relais #${esc(e.hop)} · Pas ${esc(e.step)} · <strong>${esc(e.type)}</strong> · mode=${esc(e.ui_mode || "—")} ${e.backend_s ? `(${e.backend_s}s)` : ""}</div>
+              <div>${esc(msg)}</div>
+              ${Array.isArray(e.actions) ? `<div class="meta">Actions : ${esc(e.actions.map(a => `${a.action}(${JSON.stringify(a.args || {})})`).join(", "))}</div>` : ""}
+            </div>`;
+          }).join("")}
         </div>
+        ${sondeurEvs.length ? `<div class="section">
+          <h2>Journal Sondeur de la campagne (${sondeurEvs.length} evenements)</h2>
+          ${renderSondeurRows(sondeurEvs)}
+        </div>` : ""}
       `;
+
+      view.querySelectorAll("details[data-report]").forEach(det => {
+        det.addEventListener("toggle", async () => {
+          if (!det.open || det.dataset.loaded) return;
+          const body = det.querySelector(".report-body");
+          const txt = await readText(det.dataset.report);
+          body.innerHTML = txt ? `<pre>${esc(txt)}</pre>` : `<p class="meta">Impossible de lire le rapport.</p>`;
+          det.dataset.loaded = "1";
+        });
+      });
     }
 
     document.getElementById("btn-refresh").addEventListener("click", loadSessions);
-    document.getElementById("btn-prune").addEventListener("click", async () => {
-      const btn = document.getElementById("btn-prune");
+    document.getElementById("btn-memories").addEventListener("click", async () => {
+      await loadRuntimeCards();
+      renderMemoriesView();
+    });
+
+    document.getElementById("btn-clean-tests").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-clean-tests");
       btn.disabled = true;
-      btn.textContent = "Nettoyage...";
+      btn.textContent = "Analyse...";
       try {
-        const r = await fetch("/.trieste/actions/prune_logs", {
-          method: "POST",
-          body: JSON.stringify({ mode: "prune", keep_live: 12 })
-        });
-        const res = await r.json();
-        alert(`Nettoyage termine : ${res.removed_count ?? 0} dossier(s) de test/anciens supprimes, ${res.kept_live_count ?? 0} dossier(s) live conserves.`);
+        const preview = await callAction({ mode: "clean-tests", dry_run: true });
+        const candidates = Array.isArray(preview.removed) ? preview.removed : [];
+        if (!candidates.length) {
+          alert(`Aucun artefact de test supprimable (${preview.skipped_protected_count ?? 0} protege(s)).`);
+          return;
+        }
+        const sample = candidates.slice(0, 15).join("\n- ");
+        const more = candidates.length > 15 ? `\n... (+${candidates.length - 15} autre(s))` : "";
+        const ok = confirm(`Supprimer ${candidates.length} artefact(s) de test (aucune session live touchee) ?\n\n- ${sample}${more}`);
+        if (!ok) return;
+
+        btn.textContent = "Nettoyage...";
+        const res = await callAction({ mode: "clean-tests", dry_run: false });
+        alert(`Nettoyage tests termine : ${res.removed_count ?? 0} artefact(s) supprime(s).`);
         await loadSessions();
       } catch (e) {
-        alert("Erreur nettoyage : " + e);
+        alert("Erreur clean-tests : " + e.message);
       } finally {
         btn.disabled = false;
         btn.textContent = "Nettoyer tests";
+      }
+    });
+
+    document.getElementById("btn-clean-runtime").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-clean-runtime");
+      btn.disabled = true;
+      btn.textContent = "Analyse...";
+      try {
+        const preview = await callAction({ mode: "clean-runtime", dry_run: true });
+        const count = preview?.relay_status?.removed_test_events ?? 0;
+        if (!count) {
+          alert("relay_status.json est deja propre (0 evenement test_*).");
+          return;
+        }
+        const ok = confirm(`Purger ${count} evenement(s) test_* de logs/runtime/relay_status.json (conserve ${preview?.relay_status?.remaining_events ?? 0} evenement(s) live) ?`);
+        if (!ok) return;
+
+        btn.textContent = "Nettoyage...";
+        const res = await callAction({ mode: "clean-runtime", dry_run: false });
+        alert(`relay_status.json nettoye : ${res?.relay_status?.removed_test_events ?? 0} evenement(s) test_* supprime(s), ${res?.relay_status?.remaining_events ?? 0} conserve(s).`);
+        await loadRuntimeCards();
+      } catch (e) {
+        alert("Erreur clean-runtime : " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Nettoyer relay_status";
       }
     });
 

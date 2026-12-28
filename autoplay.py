@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from core.basalt_manager import (
+    SingleAgentLock,
     get_memory_telemetry,
     start_basalt_server,
     stop_basalt_server,
@@ -27,6 +29,7 @@ from core.paths import (
     NESTS_DIR,
     SPECIALIST_NESTS,
     STOP_REQUEST_PATH,
+    SUPPORT_NESTS,
     ensure_pykotor_path,
     ensure_runtime_dirs,
 )
@@ -73,7 +76,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
     )
 
-    for pkg in ("requests", "mss", "win32gui", "PIL", "pykotor"):
+    for pkg in ("requests", "mss", "win32gui", "PIL", "pyautogui", "pykotor"):
         try:
             importlib.import_module(pkg)
             report_check(f"Import {pkg}", True)
@@ -137,6 +140,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         nest_dir = NESTS_DIR / nest
         report_check(f"Nid {nest}", nest_dir.is_dir(), str(nest_dir))
 
+    for sup_nest in SUPPORT_NESTS:
+        sup_dir = NESTS_DIR / sup_nest
+        report_check(f"Nid support {sup_nest}", sup_dir.is_dir(), str(sup_dir))
+
     for spec_nest in SPECIALIST_NESTS:
         try:
             tools = load_nest_tools(spec_nest)
@@ -156,24 +163,84 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 1
 
 
+_RUN_FAILURE_STATUSES = {
+    "BACKEND_ERROR",
+    "ACTION_ERROR",
+    "ERROR",
+    "FAILED",
+    "ABORT",
+    "ABORTED",
+    "BLOCKED",
+    "STUCK_FINAL",
+    "ESCALATE_USER",
+}
+
+
 def _notify_driver_stop_state(endpoint: str, payload: dict | None = None) -> bool:
     try:
         import requests
 
         r = requests.post(f"{DRIVER_URL.rstrip('/')}/{endpoint.lstrip('/')}", json=payload or {}, timeout=1.5)
-        return r.status_code == 200
+        if r.status_code != 200:
+            return False
+        body = r.json()
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            return False
+        return endpoint != "resume" or body.get("stopped") is False
     except Exception:
         return False
 
 
+def _check_driver_server_ready() -> tuple[bool, str]:
+    try:
+        import requests
+
+        r = requests.get(f"{DRIVER_URL.rstrip('/')}/health", timeout=2.0)
+        if r.status_code != 200:
+            return False, f"HTTP {r.status_code}"
+        body = r.json()
+        if not isinstance(body, dict) or body.get("service") != "kotor2-driver":
+            return False, "Réponse inattendue du pilote"
+        if body.get("desktop_ok") is not True:
+            return False, "Bureau interactif indisponible"
+        if body.get("hotkey_watcher_active") is not True:
+            return False, "Surveillance F12/Pause inactive"
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _rearm_live_session_under_lock(allow_local_driver: bool) -> tuple[bool, str]:
+    """Verifie le serveur pilote :8081 (sauf opt-in local) et rearme stop.request + /resume sous verrou."""
+    srv_ok, srv_detail = _check_driver_server_ready()
+    if not srv_ok and not allow_local_driver:
+        return (
+            False,
+            f"Serveur pilote ({DRIVER_URL}) indisponible ({srv_detail}) : la surveillance F12/Pause est requise "
+            "pour une session live (lancer start_driver_server.bat ou passer --allow-local-driver).",
+        )
+    if srv_ok:
+        # Le serveur retire lui-même le signal après la fin des entrées en cours.
+        if not _notify_driver_stop_state("resume") or STOP_REQUEST_PATH.is_file():
+            return False, f"Echec du rearmement POST {DRIVER_URL}/resume."
+    else:
+        try:
+            STOP_REQUEST_PATH.unlink(missing_ok=True)
+        except OSError as exc:
+            return False, f"Impossible de retirer {STOP_REQUEST_PATH}: {exc}"
+    return True, "ok"
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ensure_runtime_dirs()
-    try:
-        STOP_REQUEST_PATH.unlink(missing_ok=True)
-    except OSError:
-        pass
+    # Un --dry-run ne doit jamais effacer un vrai signal d'arret F12 ni toucher au serveur :8081 !
     if not args.dry_run:
-        _notify_driver_stop_state("resume")
+        with SingleAgentLock(agent_name="Organisateur:rearm"):
+            ok_rearm, err_rearm = _rearm_live_session_under_lock(bool(getattr(args, "allow_local_driver", False)))
+        if not ok_rearm:
+            print(json.dumps({"ok": False, "status": "DRIVER_UNAVAILABLE", "error": err_rearm}, indent=2, ensure_ascii=False))
+            return 2
+
     orch = SequentialRelayOrchestrator(
         backend_mode=args.backend,
         isolate_processes=not args.in_process,
@@ -185,7 +252,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     summary = orch.run(start_nest="Joueur", goal=args.goal or "")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return 0
+    final_status = str(summary.get("status") or "").strip().upper()
+    return 1 if final_status in _RUN_FAILURE_STATUSES else 0
 
 
 def cmd_stop(_args: argparse.Namespace) -> int:
@@ -224,17 +292,10 @@ def cmd_ask_nest(args: argparse.Namespace) -> int:
 
 
 def cmd_new_game(args: argparse.Namespace) -> int:
-    from core.basalt_manager import SingleAgentLock, build_backend
+    from core.basalt_manager import build_backend
     from core.specialist_runner import load_nest_module
 
     ensure_runtime_dirs()
-    try:
-        STOP_REQUEST_PATH.unlink(missing_ok=True)
-    except OSError:
-        pass
-    if not args.dry_run:
-        _notify_driver_stop_state("resume")
-
     chargen_mod = load_nest_module("Joueur", "content/chargen_controller.py")
     backend = build_backend(
         backend_mode=args.backend,
@@ -242,6 +303,11 @@ def cmd_new_game(args: argparse.Namespace) -> int:
         default_nest="Joueur",
     )
     with SingleAgentLock(agent_name="Joueur:chargen"):
+        if not args.dry_run:
+            ok_rearm, err_rearm = _rearm_live_session_under_lock(bool(getattr(args, "allow_local_driver", False)))
+            if not ok_rearm:
+                print(json.dumps({"ok": False, "status": "DRIVER_UNAVAILABLE", "error": err_rearm}, indent=2, ensure_ascii=False))
+                return 2
         controller = chargen_mod.CharacterCreationController(
             backend=backend,
             archetype=args.archetype,
@@ -251,6 +317,8 @@ def cmd_new_game(args: argparse.Namespace) -> int:
         )
         result = controller.run()
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if result.get("status") == "ALREADY_IN_GAME":
+        return 3
     return 0 if result.get("ok") else 1
 
 
@@ -260,6 +328,8 @@ def cmd_start_basalt(args: argparse.Namespace) -> int:
         wait_ready_s=args.wait_s,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if "ready" in result:
+        return 0 if result.get("ready") else 1
     return 0 if result.get("started") or result.get("already_running") else 1
 
 
@@ -288,6 +358,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--in-process", action="store_true")
     p_run.add_argument("--mock-script", default=None)
     p_run.add_argument("--goal", default="")
+    p_run.add_argument(
+        "--allow-local-driver",
+        action="store_true",
+        help="Autorise explicitement le mode pilote local sans serveur :8081 (sans surveillance F12).",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_stop = sub.add_parser("stop", help="Demande l'arret propre a la fin du pas en cours via logs/runtime/stop.request.")
@@ -312,6 +387,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--mock-script", default=None)
     p_new.add_argument("--max-steps", type=int, default=0, help="0 = illimite tant que l'ecran progresse.")
     p_new.add_argument("--dry-run", action="store_true")
+    p_new.add_argument(
+        "--allow-local-driver",
+        action="store_true",
+        help="Autorise explicitement le mode pilote local sans serveur :8081 (sans surveillance F12).",
+    )
     p_new.set_defaults(func=cmd_new_game)
 
     p_start = sub.add_parser("start-basalt", help="Demarre le serveur Basalt en arriere-plan.")
@@ -328,7 +408,34 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    if args.command not in ("run", "new-game") or args.dry_run:
+        return int(args.func(args))
+
+    # Le verrou de chaque agent est libéré entre deux relais. Un deuxième
+    # lanceur ne doit pas profiter de cet intervalle pour réarmer le pilote.
+    campaign = SingleAgentLock(
+        lock_path=STOP_REQUEST_PATH.with_name("active_campaign.lock"),
+        agent_name=f"Organisateur:{args.command}",
+        timeout_s=0,
+    )
+    try:
+        campaign.acquire()
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "status": "CAMPAIGN_BUSY", "error": str(exc)}, ensure_ascii=False))
+        return 2
+
+    # Les relais démarrés en sous-processus héritent aussi de cette exigence.
+    previous = os.environ.get("KOTOR2_REQUIRE_DRIVER")
+    try:
+        if not args.allow_local_driver:
+            os.environ["KOTOR2_REQUIRE_DRIVER"] = "1"
+        return int(args.func(args))
+    finally:
+        campaign.release()
+        if previous is None:
+            os.environ.pop("KOTOR2_REQUIRE_DRIVER", None)
+        else:
+            os.environ["KOTOR2_REQUIRE_DRIVER"] = previous
 
 
 if __name__ == "__main__":

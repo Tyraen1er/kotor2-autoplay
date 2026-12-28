@@ -1,22 +1,32 @@
-"""Suivi persistant des interactions PNJ par session pour Kotor2-autoplay.
+"""Suivi persistant des interactions PNJ par session et par instance (`poi_key`) pour Kotor2-autoplay.
 
 Evite que le Joueur ne relance indefiniment une conversation avec un PNJ deja
-aborde dans le meme module. Stockage JSON dans
-`logs/sessions/<session_id>/npc_tracker.json`.
+aborde dans le meme module, tout en distinguant des PNJ homonymes places a des
+coordonnees differentes lorsqu'une cle d'instance `poi_key` / `(x, y)` est fournie.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from exploration_tracker import _keys_match, _resolve_module_and_key  # noqa: E402
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SESSIONS_DIR = PROJECT_ROOT / "logs" / "sessions"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from core.paths import SESSIONS_DIR as DEFAULT_SESSIONS_DIR  # noqa: E402
 
 
 def _norm(value: Any) -> str:
@@ -28,7 +38,7 @@ def _poi_npc_id(poi: dict[str, Any]) -> str:
 
 
 class NpcInteractionTracker:
-    """Persiste les PNJ deja abordes par module pour une session donnee."""
+    """Persiste les PNJ deja abordes (dialogue effectivement ouvert) par module/instance."""
 
     def __init__(
         self,
@@ -70,26 +80,63 @@ class NpcInteractionTracker:
                 if ids
             },
         }
-        self.path.write_text(
+        tmp = self.path.with_name(f"{self.path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+        tmp.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(tmp, self.path)
 
-    def has_spoken(self, module: str, npc_id: str) -> bool:
-        mod_k = _norm(module)
-        npc_k = _norm(npc_id)
-        if not mod_k or not npc_k:
+    def has_spoken(
+        self,
+        module: str,
+        npc_id: str | dict[str, Any] = "",
+        *,
+        poi_key: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        poi: dict[str, Any] | None = None,
+    ) -> bool:
+        mod_k, resolved_k = _resolve_module_and_key(
+            module,
+            npc_id,
+            poi_key=poi_key,
+            kind="npc" if (poi_key or poi is not None or isinstance(npc_id, dict) or (x is not None and y is not None)) else "",
+            x=x,
+            y=y,
+            poi=poi,
+            default_kind="npc",
+        )
+        if not mod_k or not resolved_k:
             return False
-        return npc_k in self._spoken.get(mod_k, set())
+        bucket = self._spoken.get(mod_k, set())
+        return any(_keys_match(stored, resolved_k) for stored in bucket)
 
-    def mark_spoken(self, module: str, npc_id: str) -> None:
-        mod_k = _norm(module)
-        npc_k = _norm(npc_id)
-        if not mod_k or not npc_k:
+    def mark_spoken(
+        self,
+        module: str,
+        npc_id: str | dict[str, Any] = "",
+        *,
+        poi_key: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        poi: dict[str, Any] | None = None,
+    ) -> None:
+        mod_k, resolved_k = _resolve_module_and_key(
+            module,
+            npc_id,
+            poi_key=poi_key,
+            kind="npc" if (poi_key or poi is not None or isinstance(npc_id, dict) or (x is not None and y is not None)) else "",
+            x=x,
+            y=y,
+            poi=poi,
+            default_kind="npc",
+        )
+        if not mod_k or not resolved_k:
             return
         bucket = self._spoken.setdefault(mod_k, set())
-        if npc_k not in bucket:
-            bucket.add(npc_k)
+        if resolved_k not in bucket:
+            bucket.add(resolved_k)
             self._save()
 
     def find_nearby_unspoken_npc(
@@ -119,7 +166,7 @@ class NpcInteractionTracker:
             if require_conversation and not str(poi.get("conversation") or "").strip():
                 continue
             npc_id = _poi_npc_id(poi)
-            if not npc_id or self.has_spoken(module, npc_id):
+            if not npc_id or self.has_spoken(module, npc_id, poi=poi):
                 continue
             if party_low and (
                 _norm(poi.get("name")) in party_low

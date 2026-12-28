@@ -4,6 +4,13 @@ Utilise le build fourni par Regles-Jeu::plan_character_creation_build et pilote
 les ecrans successifs en 1024x768 (Nouvelle partie, Sexe/Classe, Personnalise,
 Portrait, Attributs, Competences, Dons, Saisie du Nom via type_text, Jouer)
 jusqu'a l'entree en jeu (ingame=True, leader_valid=True).
+
+Regle P1 #8 :
+- Si des l'observation initiale (avant toute etape hors-jeu observee dans cette
+  execution), une partie est deja active (`is_in_game(gs)`), renvoie immediatement
+  `{"ok": False, "status": "ALREADY_IN_GAME", ...}` sans envoyer aucune touche ni clic.
+- Exige qu'au moins une etape hors-jeu (menu principal / creation) ait ete observee
+  pendant la session avant de pouvoir annoncer `INGAME_READY`.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ import inspect
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,24 +44,45 @@ MAX_BACKEND_ERRORS = 3
 ACTION_REPEAT_BEFORE_PROBE = 3
 SCREEN_STILL_PCT = 1.25
 MAX_SONDEUR_RUNS = 4
-MAX_MAIN_MENU_SHORTCUTS = 2
+MAX_MAIN_MENU_SHORTCUTS = 3
 MAX_STEPS_PER_STAGE = 18
+ALREADY_IN_GAME_MESSAGE = (
+    "Une partie est deja active; utilisez 'autoplay.py run' (option 2) pour reprendre."
+)
 
 
-def is_in_game(gs: dict[str, Any]) -> bool:
-    """Vrai uniquement sur une telemettrie fraiche confirmant l'entree en jeu."""
-    return (
-        isinstance(gs, dict)
-        and gs.get("fresh") is True
-        and gs.get("ingame") is True
-        and gs.get("leader_valid") is True
-    )
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def is_in_game(gs: dict[str, Any], *, live: bool = False) -> bool:
+    """Vrai uniquement sur un etat confirmant qu'une partie est active en jeu (jamais si fresh=False)."""
+    if not isinstance(gs, dict):
+        return False
+    ingame_val = gs.get("ingame") if "ingame" in gs else gs.get("in_game")
+    if ingame_val is not True:
+        return False
+    if gs.get("fresh") is False:
+        return False
+    if live and gs.get("fresh") is not True:
+        return False
+    if gs.get("leader_valid") is False:
+        return False
+    if live and gs.get("leader_valid") is not True:
+        return False
+    if "leader_valid" not in gs and "fresh" not in gs and not gs.get("module"):
+        return False
+    return True
 
 
 def _gs_brief(gs: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(gs, dict):
         return {}
-    return {k: gs.get(k) for k in ("available", "fresh", "ingame", "leader_valid", "module", "paused", "combat", "dlg_active")}
+    return {
+        k: gs.get(k)
+        for k in ("available", "fresh", "ingame", "in_game", "leader_valid", "module", "paused", "combat", "dlg_active")
+        if k in gs or k in ("available", "fresh", "ingame", "leader_valid", "module", "paused", "combat", "dlg_active")
+    }
 
 
 CHARGEN_SYSTEM_PROMPT = """Tu es le controleur de creation de personnage KotOR 2 (fenetre 1024x768).
@@ -112,6 +141,7 @@ class CharacterCreationController:
         max_probes: int = 8,
         dry_run: bool = False,
         driver_adapter: Any = None,
+        sessions_dir: Path | None = None,
     ) -> None:
         self.backend = backend
         self.build = get_recommended_build(archetype=archetype, name=name)
@@ -119,6 +149,8 @@ class CharacterCreationController:
         self.max_probes = int(max_probes)
         self.dry_run = bool(dry_run)
         self.driver_adapter = driver_adapter
+        base_sessions = sessions_dir if sessions_dir is not None else getattr(driver_adapter, "sessions_dir", None)
+        self._sessions_dir = Path(base_sessions) if base_sessions is not None else SESSIONS_DIR
 
     def _call_backend(self, user_prompt: str, image: Any = None) -> dict[str, Any]:
         mime, image_b64 = encode_pil_image_b64(image, max_width=768, fmt="JPEG", quality=88)
@@ -143,11 +175,12 @@ class CharacterCreationController:
 
     def run(self) -> dict[str, Any]:
         """Lance la creation ; trace chaque evenement dans logs/sessions/chargen_<horodatage>/ et renvoie le resultat."""
-        self.session_dir = SESSIONS_DIR / f"chargen_{time.strftime('%Y%m%d_%H%M%S')}"
+        self.session_dir = self._sessions_dir / f"chargen_{time.strftime('%Y%m%d_%H%M%S')}"
         self._log_path = self.session_dir / CHARGEN_JOURNAL_NAME
         print(f"[CHARGEN] Journal : {self._log_path}", flush=True)
         result = self._run()
         try:
+            self.session_dir.mkdir(parents=True, exist_ok=True)
             (self.session_dir / CHARGEN_RESULT_NAME).write_text(
                 json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -162,7 +195,14 @@ class CharacterCreationController:
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             with self._log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, **payload}, ensure_ascii=False, default=str) + "\n")
+                fh.write(
+                    json.dumps(
+                        {"ts": _now_iso(), "event": event, **payload},
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    + "\n"
+                )
         except Exception:
             pass
 
@@ -171,6 +211,8 @@ class CharacterCreationController:
         self._log("start", live=use_live, dry_run=self.dry_run, max_steps=self.max_steps, build=self.build)
         driver_mod: Any = None
         remote_url: str | None = None
+        observed_out_of_game = False
+
         if use_live:
             import kotor2_driver as driver_mod  # type: ignore[no-redef]
             import requests
@@ -203,7 +245,11 @@ class CharacterCreationController:
                     try:
                         img_wait = driver_mod.do_capture(grid=False, focus=True, remote_url=remote_url)
                         if driver_mod.is_main_menu_image(img_wait):
-                            time.sleep(1.0)
+                            observed_out_of_game = True
+                            # Laisser la scene 3D du menu principal et DirectInput8 se stabiliser (3.0 s)
+                            t_settle = time.monotonic() + 3.0
+                            while time.monotonic() < t_settle and not STOP_REQUEST_PATH.is_file():
+                                time.sleep(0.1)
                             break
                         driver_mod.do_press("enter", hold=0.08, remote_url=remote_url)
                     except Exception:
@@ -213,7 +259,6 @@ class CharacterCreationController:
         history: list[str] = []
         last_gs: dict[str, Any] = {}
         backend_errors = 0
-        # Centre de reflexion (nid Sondeur) : memoire d'interface et detection de stagnation.
         ui_knowledge = getattr(self.driver_adapter, "ui_knowledge", None) or UIKnowledge()
         sondeur_notes: list[str] = []
         sondeur_runs = 0
@@ -240,7 +285,7 @@ class CharacterCreationController:
                 return False
 
         def _run_sondeur(objective: str, first_key: str = "", step_idx: int = 0) -> None:
-            nonlocal sondeur_runs, prev_img
+            nonlocal sondeur_runs, prev_img, mouse_unlocked
             sondeur_mod = load_nest_module("Sondeur", "content/probe_agent.py")
             probe_driver = getattr(self.driver_adapter, "probe_driver", None) if self.driver_adapter is not None else None
             if probe_driver is None and use_live:
@@ -262,7 +307,6 @@ class CharacterCreationController:
                 self._log("sondeur_error", step=step_idx, error=str(exc))
                 return
             sondeur_runs += 1
-            # Souris debloquee en dernier recours uniquement sur l'ecran courant apres passage du Sondeur.
             mouse_unlocked = True
             self._log(
                 "sondeur_end",
@@ -296,13 +340,13 @@ class CharacterCreationController:
             ui_mode = "CHARGEN"
             if self.driver_adapter is not None and hasattr(self.driver_adapter, "observe"):
                 obs = self.driver_adapter.observe() or {}
-                last_gs = dict(obs.get("game_state") or {})
+                last_gs = dict(obs.get("game_state") or obs.get("gs") or {})
                 ui_mode = str(obs.get("ui_mode") or "CHARGEN")
                 img = obs.get("image")
             elif use_live:
                 last_gs = driver_mod.read_game_state()
                 try:
-                    img = driver_mod.capture_crop_hd(region="full_1024", focus=True, remote_url=remote_url)
+                    img = driver_mod.capture_crop_hd(region="full_1024", focus=False, remote_url=remote_url)
                 except Exception:
                     img = None
                 ui_mode = driver_mod.detect_ui_mode(last_gs, img)
@@ -310,12 +354,55 @@ class CharacterCreationController:
                 last_gs = {"fresh": False, "ingame": False, "leader_valid": False, "module": ""}
                 ui_mode = "MAIN_MENU" if step_idx == 1 else "CHARGEN"
 
+            currently_in_game = is_in_game(last_gs, live=use_live)
+            self._log(
+                "step",
+                step=step_idx,
+                max_steps=self.max_steps,
+                ui_mode=ui_mode,
+                observed_out_of_game=observed_out_of_game,
+                game_state=_gs_brief(last_gs),
+            )
+
+            # P1 #8 : si une partie est deja ouverte avant toute etape hors-jeu observee -> ALREADY_IN_GAME (0 touche/clic)
+            if currently_in_game:
+                if not observed_out_of_game:
+                    active_mod = str(last_gs.get("module") or "")
+                    self._log(
+                        "already_in_game",
+                        step=step_idx,
+                        module=active_mod,
+                        game_state=_gs_brief(last_gs),
+                    )
+                    return {
+                        "ok": False,
+                        "steps": 0,
+                        "status": "ALREADY_IN_GAME",
+                        "module": active_mod,
+                        "message": ALREADY_IN_GAME_MESSAGE,
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+                self._log("ingame_ready", step=step_idx, game_state=_gs_brief(last_gs))
+                return {
+                    "ok": True,
+                    "steps": step_idx,
+                    "status": "INGAME_READY",
+                    "build": self.build,
+                    "game_state": last_gs,
+                    "history": history,
+                }
+
+            # Une etape hors-jeu reelle (menu principal ou creation, hors simple chargement initial) a ete observee
+            if ui_mode.strip().upper() not in ("LOADING", "HUD_INGAME", "DIALOGUE", "DIALOGUE_OR_CUTSCENE"):
+                observed_out_of_game = True
+
             known_text = ""
             if img is not None:
                 try:
                     entry, _dist = ui_knowledge.match(img)
                     known_text = UIKnowledge.format_for_prompt(entry)
-                    # Stagnation : 3 pas consecutifs avec ecran immobile -> Sondeur (jamais sur un ecran qui progresse).
                     if prev_img is not None and _screen_still(prev_img, img):
                         still_screen_streak += 1
                     else:
@@ -368,20 +455,6 @@ class CharacterCreationController:
                     self._log("knowledge_error", step=step_idx, error=str(exc))
                 prev_img = img
 
-            # Ne jamais conclure INGAME_READY sur un game_state.txt perime (fresh=False) !
-            is_fresh = last_gs.get("fresh", True) if not use_live else bool(last_gs.get("fresh"))
-            self._log("step", step=step_idx, max_steps=self.max_steps, ui_mode=ui_mode, game_state=_gs_brief(last_gs))
-            if is_fresh and last_gs.get("ingame") is True and last_gs.get("leader_valid") is True:
-                self._log("ingame_ready", step=step_idx, game_state=_gs_brief(last_gs))
-                return {
-                    "ok": True,
-                    "steps": step_idx,
-                    "status": "INGAME_READY",
-                    "build": self.build,
-                    "game_state": last_gs,
-                    "history": history,
-                }
-
             # Court-circuit 0-LLM sur ecran de chargement noir (LOADING) et videos BIK d'intro apres validation Jouer
             if use_live and ui_mode == "LOADING" and loading_waits < 45:
                 loading_waits += 1
@@ -424,13 +497,24 @@ class CharacterCreationController:
                         m_res = driver_mod.run_ui_macro("new_game", args={"client_size": client_size}, remote_url=remote_url)
                         self._log("main_menu_shortcut_done", step=step_idx, attempt=1, result=m_res)
                         history.append("macro(new_game)")
-                    else:
-                        # 2e essai : centre haut du bouton "Nouvelle partie" (1024x768 -> 620, 345 ; 390 = Charger partie)
+                    elif main_menu_shortcut_tries == 2:
+                        # 2e essai : clic d'amorcage neutre (WM_MOUSEACTIVATE / DirectInput8) puis centre BTN_NEWGAME (620, 355)
+                        px = round(40 * client_size[0] / 1024.0)
+                        py = round(40 * client_size[1] / 768.0)
+                        driver_mod.do_click(px, py, hold=0.06, remote_url=remote_url)
+                        time.sleep(0.4)
                         sx = round(620 * client_size[0] / 1024.0)
-                        sy = round(345 * client_size[1] / 768.0)
-                        c_res = driver_mod.do_click(sx, sy, remote_url=remote_url)
-                        time.sleep(1.5)
+                        sy = round(355 * client_size[1] / 768.0)
+                        c_res = driver_mod.do_click(sx, sy, hold=0.14, remote_url=remote_url)
+                        time.sleep(2.0)
                         self._log("main_menu_shortcut_done", step=step_idx, attempt=2, result=c_res)
+                        history.append(f"click({sx},{sy})")
+                    else:
+                        sx = round(620 * client_size[0] / 1024.0)
+                        sy = round(360 * client_size[1] / 768.0)
+                        c_res = driver_mod.do_click(sx, sy, hold=0.14, remote_url=remote_url)
+                        time.sleep(2.0)
+                        self._log("main_menu_shortcut_done", step=step_idx, attempt=main_menu_shortcut_tries, result=c_res)
                         history.append(f"click({sx},{sy})")
                 except Exception as exc:
                     history.append(f"macro(new_game:ERREUR:{exc})")
@@ -478,7 +562,6 @@ class CharacterCreationController:
             try:
                 decision = self._call_backend(user_prompt, image=image_for_llm)
             except Exception as exc:
-                # Ex. HTTP 500 de Basalt (garde RAM franchie) : on journalise, on reessaie, sans faire planter la creation.
                 backend_errors += 1
                 self._log("backend_error", step=step_idx, ui_mode=ui_mode, error=str(exc), consecutive=backend_errors)
                 if backend_errors >= MAX_BACKEND_ERRORS:
@@ -557,7 +640,6 @@ class CharacterCreationController:
                 history.append(f"{name}({args.get('name') or args.get('text') or args.get('key') or ''})")
 
                 if name == "probe":
-                    # Demande explicite au centre de reflexion : bornee par MAX_SONDEUR_RUNS comme la stagnation auto.
                     if sondeur_runs >= MAX_SONDEUR_RUNS:
                         history[-1] = "probe_refuse(budget Sondeur epuise)"
                         self._log("sondeur_budget_exhausted", step=step_idx, sondeur_runs=sondeur_runs)
@@ -571,7 +653,6 @@ class CharacterCreationController:
                     break
 
                 if name == "scan_feats":
-                    # Balayage clavier rapide (sans LLM par ligne) produisant une planche-contact pour le pas suivant.
                     t_scan = time.monotonic()
                     self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)
                     try:
@@ -585,6 +666,16 @@ class CharacterCreationController:
                             )
                         else:
                             scan_res = {"ok": True, "scanned": 0, "step_key": "down", "contact_sheet": None}
+                        if isinstance(scan_res, dict) and scan_res.get("stopped"):
+                            self._log("stop", step=step_idx)
+                            return {
+                                "ok": False,
+                                "steps": step_idx,
+                                "status": "STOPPED_BY_USER",
+                                "build": self.build,
+                                "game_state": last_gs,
+                                "history": history,
+                            }
                         if isinstance(scan_res, dict) and scan_res.get("contact_sheet") is not None:
                             pending_contact_sheet = scan_res["contact_sheet"]
                             pending_scan_note = (
@@ -604,8 +695,7 @@ class CharacterCreationController:
                     break
 
                 if name == "done":
-                    # Un "done" du modele n'est accepte que si la telemettrie confirme l'entree en jeu.
-                    if not is_in_game(last_gs):
+                    if not (is_in_game(last_gs, live=use_live) and observed_out_of_game):
                         history[-1] = "done_refuse(hors partie)"
                         self._log("done_refused", step=step_idx, ui_mode=ui_mode, game_state=_gs_brief(last_gs))
                         break
@@ -666,15 +756,36 @@ class CharacterCreationController:
                         elif name == "wait":
                             time.sleep(min(8.0, max(0.2, float(args.get("seconds", 1.5)))))
                 except Exception as exc:
+                    if STOP_REQUEST_PATH.is_file() or exc.__class__.__name__ == "StoppedByUser":
+                        self._log("stop", step=step_idx)
+                        return {
+                            "ok": False,
+                            "steps": step_idx,
+                            "status": "STOPPED_BY_USER",
+                            "build": self.build,
+                            "game_state": last_gs,
+                            "history": history,
+                        }
                     history[-1] = f"{name}(ERREUR: {exc})"
                     self._log("action_error", step=step_idx, action=name, error=str(exc), action_s=round(time.monotonic() - t_act, 2))
-                    continue
+                    break
+
+                if isinstance(act_res, dict) and (act_res.get("stopped") is True or act_res.get("status") == "STOPPED_BY_USER"):
+                    self._log("stop", step=step_idx)
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "STOPPED_BY_USER",
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+
                 done_payload: dict[str, Any] = {"step": step_idx, "action": name, "action_s": round(time.monotonic() - t_act, 2)}
                 if isinstance(act_res, dict) and ("screen" in act_res or "client" in act_res):
                     done_payload["client"] = act_res.get("client")
                     done_payload["screen"] = act_res.get("screen")
                 self._log("action_done", **done_payload)
-                # Suivi de stagnation : meme action repetee alors que l'ecran ne bouge pas.
                 sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                 if name in ("wait", "done"):
                     continue
@@ -693,3 +804,7 @@ class CharacterCreationController:
             "game_state": last_gs,
             "history": history,
         }
+
+
+# Alias explicite
+CharGenController = CharacterCreationController

@@ -181,10 +181,6 @@ class SequentialRelayOrchestrator:
 
         for hop in range(1, max_hops + 1):
             if STOP_REQUEST_PATH.is_file():
-                try:
-                    STOP_REQUEST_PATH.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 final_status = "STOPPED_BY_USER"
                 break
 
@@ -223,6 +219,9 @@ class SequentialRelayOrchestrator:
             reports.append(report)
             report_paths.append(report_path)
 
+            if STOP_REQUEST_PATH.is_file():
+                final_status = "STOPPED_BY_USER"
+                break
             if single_turn:
                 final_status = report.status or "OK"
                 break
@@ -234,14 +233,7 @@ class SequentialRelayOrchestrator:
                 or status_upper in _TERMINAL_STATUSES
                 or next_nest not in ALL_NESTS
             ):
-                if STOP_REQUEST_PATH.is_file():
-                    try:
-                        STOP_REQUEST_PATH.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    final_status = "STOPPED_BY_USER"
-                else:
-                    final_status = report.status or "DONE"
+                final_status = report.status or "DONE"
                 break
 
             current_nest = next_nest

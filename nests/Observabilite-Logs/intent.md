@@ -11,6 +11,7 @@ Superviser les journaux de sessions (JSONL, rapports de relais, captures), audit
 
 - Ne jamais supprimer automatiquement une session live recente sans conserver au moins les 10 dernieres sessions live (`--keep-live 10`).
 - Lors d'un changement d'algorithme de signature dans `core/ui_knowledge.py`, purger `logs/runtime/ui_knowledge.json` pour eviter les collisions avec d'anciennes signatures.
+- Sur GPU 10 Go avec Basalt (`prompt-cache: 8`, `vram-reserve-mib: 1024`), un appel Vision de 120-135 s au premier pas apres un relais inter-nids (recalcul du prefill apres eviction du cache par les autres agents) ainsi qu'une VRAM autour de 8.9-9.2 / 10.2 Go sont le comportement physique normal et ne doivent pas etre classes comme anomalies.
 - Executer tout script Python avec `-B` (`sys.dont_write_bytecode = True`).
 
 ## One-off tasks

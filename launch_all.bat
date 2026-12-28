@@ -9,25 +9,43 @@ echo   KotOR 2 Autoplay (Mistral 5 Nano / Basalt + Driver v2.3)
 echo   Arret propre immediat a tout moment : touche F12 ou Pause
 echo ============================================================
 echo.
+echo Que veux-tu lancer ?
+echo   [1] Nouvelle partie + creation de personnage puis campagne autonome continue
+echo   [2] Continuer / jouer la partie en cours (campagne continue)
+echo   [3] Diagnostic systeme uniquement (autoplay.py doctor)
+echo   [4] Demander l'arret propre d'une campagne en cours (autoplay.py stop)
+echo.
+set /p CHOICE="Choix [1/2/3/4, defaut=1] : "
+if "%CHOICE%"=="" set CHOICE=1
 
-echo [1/3] Verification du serveur pilote bureau (127.0.0.1:8081)...
-python -B -c "import requests, sys; sys.exit(0 if requests.get('http://127.0.0.1:8081/health', timeout=2).status_code == 200 else 1)" 2>nul
-if not errorlevel 1 goto :driver_ok
+if "%CHOICE%"=="3" goto :run_doctor
+if "%CHOICE%"=="4" goto :run_stop
+if "%CHOICE%"=="1" goto :ensure_services
+if "%CHOICE%"=="2" goto :ensure_services
+echo Choix invalide : %CHOICE%
+goto :end
+
+:ensure_services
+echo.
+echo [1/2] Verification du serveur pilote bureau (127.0.0.1:8081)...
+set /a D_TRIES=0
+python -B -c "import requests; requests.get('http://127.0.0.1:8081/health', timeout=2)" 2>nul
+if not errorlevel 1 goto :check_driver
 
 echo   -^> Lancement de start_driver_server.bat...
 start "KotOR 2 Driver (8081)" cmd /c "%~dp0start_driver_server.bat"
-set /a D_TRIES=0
 
 :wait_driver
 timeout /t 1 /nobreak >nul
-python -B -c "import requests, sys; sys.exit(0 if requests.get('http://127.0.0.1:8081/health', timeout=2).status_code == 200 else 1)" 2>nul
+:check_driver
+python -B -c "import sys, autoplay; sys.exit(0 if autoplay._check_driver_server_ready()[0] else 1)" 2>nul
 if not errorlevel 1 goto :driver_ok
 set /a D_TRIES+=1
 if %D_TRIES% GEQ 30 goto :driver_fail
 goto :wait_driver
 
 :driver_fail
-echo [ERREUR] Le serveur pilote bureau n'a pas repondu sur :8081.
+echo [ERREUR] Verifier le serveur :8081, le bureau interactif et la surveillance F12/Pause.
 pause
 exit /b 1
 
@@ -35,9 +53,16 @@ exit /b 1
 echo   -^> Pilote bureau PRET sur http://127.0.0.1:8081
 echo.
 
-echo [2/3] Verification de Basalt / Mistral 5 Nano (127.0.0.1:8080)...
-python -B -c "import requests, sys; sys.exit(0 if requests.get('http://127.0.0.1:8080/health', timeout=2).json().get('loaded') else 1)" 2>nul
+echo [2/2] Verification de Basalt / Mistral 5 Nano (127.0.0.1:8080)...
+python -B -c "import requests, sys; r = requests.get('http://127.0.0.1:8080/health', timeout=2); sys.exit(0 if r.status_code == 200 and r.json().get('loaded') is True else 1)" 2>nul
 if not errorlevel 1 goto :basalt_ok
+
+python -B -c "import requests, sys; sys.exit(0 if requests.get('http://127.0.0.1:8080/health', timeout=2).status_code == 200 else 1)" 2>nul
+if not errorlevel 1 (
+    echo   -^> Serveur Basalt deja actif : attente de la fin du chargement du modele...
+    set /a B_TRIES=0
+    goto :wait_basalt
+)
 
 echo   -^> Lancement de start_basalt_autoplay.bat (chargement du modele en cours)...
 start "Basalt Mistral 5 Nano (8080)" cmd /c "%~dp0start_basalt_autoplay.bat"
@@ -45,7 +70,7 @@ set /a B_TRIES=0
 
 :wait_basalt
 timeout /t 3 /nobreak >nul
-python -B -c "import requests, sys; r = requests.get('http://127.0.0.1:8080/health', timeout=2).json(); p = r.get('percent'); print(f'   ... chargement Basalt ({p}%%)' if p is not None else '   ... attente Basalt', flush=True); sys.exit(0 if r.get('loaded') else 1)" 2>nul
+python -B -c "import requests, sys; resp = requests.get('http://127.0.0.1:8080/health', timeout=2); r = resp.json(); p = r.get('percent'); print(f'   ... chargement Basalt ({p}%%)' if p is not None else '   ... attente Basalt', flush=True); sys.exit(0 if resp.status_code == 200 and r.get('loaded') is True else 1)" 2>nul
 if not errorlevel 1 goto :basalt_ok
 set /a B_TRIES+=1
 if %B_TRIES% GEQ 100 goto :basalt_fail
@@ -58,28 +83,21 @@ exit /b 1
 
 :basalt_ok
 echo   -^> Basalt Mistral 5 Nano PRET sur http://127.0.0.1:8080
-echo.
-
-echo [3/3] Que veux-tu lancer ?
-echo   [1] Nouvelle partie + creation de personnage puis campagne autonome continue
-echo   [2] Continuer / jouer la partie en cours (campagne continue)
-echo   [3] Diagnostic systeme uniquement (autoplay.py doctor)
-echo   [4] Demander l'arret propre d'une campagne en cours (autoplay.py stop)
-echo.
-set /p CHOICE="Choix [1/2/3/4, defaut=1] : "
-if "%CHOICE%"=="" set CHOICE=1
 
 if "%CHOICE%"=="1" goto :run_new_game
 if "%CHOICE%"=="2" goto :run_continue
-if "%CHOICE%"=="3" goto :run_doctor
-if "%CHOICE%"=="4" goto :run_stop
-echo Choix invalide : %CHOICE%
 goto :end
 
 :run_new_game
 echo.
 echo --- Lancement Nouvelle partie + Creation de personnage ---
 python -B autoplay.py new-game
+if "%ERRORLEVEL%"=="3" (
+    echo.
+    echo [INFO] Une partie est deja ouverte dans KotOR 2 ^(ALREADY_IN_GAME^).
+    echo        Utilise le choix [2] pour continuer la partie en cours, ou reviens au menu principal du jeu.
+    goto :end
+)
 if errorlevel 1 goto :end
 echo.
 echo --- Creation terminee : passage a la boucle de jeu autonome continue ---

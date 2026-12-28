@@ -37,6 +37,26 @@ MAX_DIRECTIVE_LINES = 12
 ALLOWED_KEYS = ("up", "down", "left", "right", "enter", "tab", *(str(d) for d in range(1, 10)))
 MAX_BACKEND_ERRORS = 2
 
+# Mots-clés identifiant un ecran critique : jamais de `enter` exploratoire dessus (risque d'ecraser
+# ou de supprimer une sauvegarde, de charger une autre partie ou de quitter le jeu).
+SENSITIVE_MENU_KEYWORDS = (
+    "sauvegard",
+    "supprim",
+    "chargement",
+    "charger une partie",
+    "quitter",
+    "quitte la partie",
+    "save game",
+    "load game",
+    "delete",
+)
+
+
+def _screen_is_sensitive(*texts: Any) -> bool:
+    """Vrai si l'un des textes (objectif, pensee du modele, note d'ecran...) nomme un menu sensible."""
+    blob = " ".join(str(t or "").lower() for t in texts)
+    return any(kw in blob for kw in SENSITIVE_MENU_KEYWORDS)
+
 
 def load_system_prompt() -> str:
     if PROMPT_PATH.is_file():
@@ -49,6 +69,9 @@ def load_system_prompt() -> str:
 
 class LiveProbeDriver:
     """Sondes sur le vrai jeu, via le module pilote (ou le serveur :8081 quand il tourne)."""
+
+    # Un echec de capture en mode reel est bloquant : aucune sonde clavier ne doit partir a l'aveugle.
+    allow_headless = False
 
     def __init__(self, driver_mod: Any, remote_url: str | None) -> None:
         self.driver_mod = driver_mod
@@ -63,6 +86,9 @@ class LiveProbeDriver:
 
 class DryProbeDriver:
     """Aucune entree envoyee : pour les tests et le mode dry-run."""
+
+    # Mode simulation : une capture sans image n'est pas une erreur bloquante.
+    allow_headless = True
 
     def __init__(self, image: Any = None) -> None:
         self.image = image
@@ -153,11 +179,24 @@ def explore_screen(
     }
     _log_event(session_id, {"event": "start", "objective": objective, "max_probes": max_probes})
 
+    # Mode reel (LiveProbeDriver ou adaptateur sans `allow_headless`) : sans capture fiable, aucune
+    # sonde clavier ne doit partir a l'aveugle. Mode simulation (DryProbeDriver, mocks) : on continue
+    # sans image, comme avant.
+    headless_ok = bool(getattr(probe_driver, "allow_headless", False))
+    capture_error = ""
     try:
         img = probe_driver.capture()
     except Exception as exc:
+        capture_error = str(exc)
         _log_event(session_id, {"event": "capture_error", "error": str(exc)})
         img = None
+    if img is None and not headless_ok:
+        # Echec de capture en mode reel : on suspend toute sonde clavier (jamais d'enter a l'aveugle).
+        result["status"] = "NO_SCREEN"
+        if capture_error:
+            result["error"] = capture_error
+        _log_event(session_id, {"event": "end", "status": "NO_SCREEN", "probes": 0, "reason": "capture indisponible en mode reel"})
+        return result
     entry: dict[str, Any] | None = None
     known_text = ""
     if img is not None:
@@ -179,16 +218,42 @@ def explore_screen(
     thought = ""
     start_attempt = 1
 
+    # Attribution des essais a leur ecran de depart : `probed_on[screen_id]` = touches reellement
+    # sondees pendant que cet ecran etait affiche. Une conclusion `learned` ne peut etre ecrite que
+    # sur un ecran ou la touche a effectivement ete testee — jamais sur l'ecran d'arrivee d'une bascule.
+    screen_visits: list[str] = [entry["id"]] if entry is not None else []
+    probed_on: dict[str, set[str]] = {}
+
+    def _target_screen_for(key: str) -> str:
+        """Ecran sur lequel une conclusion portant sur `key` peut etre enregistree."""
+        if entry is not None and key in probed_on.get(entry["id"], set()):
+            return entry["id"]
+        for sid in reversed(screen_visits):
+            if sid != (entry["id"] if entry is not None else None) and key in probed_on.get(sid, set()):
+                return sid
+        return ""
+
     def _apply_probe(key_to_test: str, attempt_num: int) -> bool:
         """Execute une sonde, met a jour l'historique et re-synchronise `entry` si l'ecran a bascule."""
-        nonlocal entry, known_text, last_image, action_errors, status
+        nonlocal entry, known_text, last_image, img, action_errors, status, history, screen_visits
+        if STOP_REQUEST_PATH.is_file():
+            status = "STOPPED"
+            return False
         try:
             res = probe_driver.probe(key_to_test)
+            if (STOP_REQUEST_PATH.is_file() or res.get("stopped") or res.get("status_code") == 423
+                    or res.get("stop_reason") == "STOPPED_BY_USER"):
+                status = "STOPPED"
+                return False
+            if res.get("ok") is False and not res.get("dry_run"):
+                raise RuntimeError(res.get("error") or "Échec de la sonde")
         except Exception as exc:
             action_errors += 1
             history.append(f"essai {attempt_num} : {key_to_test} -> ERREUR : {exc}")
             _log_event(session_id, {"event": "probe_error", "attempt": attempt_num, "key": key_to_test, "error": str(exc)})
-            if "STOPPED_BY_USER" in str(exc):
+            if (STOP_REQUEST_PATH.is_file() or "STOPPED_BY_USER" in str(exc)
+                    or type(exc).__name__ == "StoppedByUser"
+                    or getattr(getattr(exc, "response", None), "status_code", None) == 423):
                 status = "STOPPED"
                 return False
             if action_errors >= 2:
@@ -197,6 +262,14 @@ def explore_screen(
             return True
         change = res.get("change") or {}
         result["probes"] += 1
+        # L'essai a eu lieu sur l'ecran courant (avant toute detection de bascule) : la touche lui
+        # appartient, quel que soit l'ecran obtenu apres l'appui.
+        if entry is not None:
+            probed_on.setdefault(entry["id"], set()).add(key_to_test)
+            try:
+                knowledge.learn(entry["id"], probe_count=1)
+            except Exception:
+                pass
         if change.get("changed_cells"):
             x0, y0, x1, y1 = change.get("bbox") or (0, 0, 0, 0)
             line = (
@@ -207,11 +280,6 @@ def explore_screen(
             line = f"essai {attempt_num} : {key_to_test} -> aucun changement visible"
         history.append(line)
         _log_event(session_id, {"event": "probe", "attempt": attempt_num, "key": key_to_test, "change": change})
-        if entry is not None:
-            try:
-                knowledge.learn(entry["id"], probe_count=1)
-            except Exception:
-                pass
         last_image = res.get("comparison_image") or last_image
 
         # Detection objective d'un changement d'ecran (ex. sous-ecran ouvert apres `enter`)
@@ -224,14 +292,24 @@ def explore_screen(
                     switch_threshold = max(knowledge.threshold * 2.5, 11.0)
                     if signature_distance(entry.get("sig"), after_sig) > switch_threshold:
                         prev_id = entry["id"]
-                        knowledge.learn(prev_id, key=key_to_test, effect="fait basculer vers un autre ecran")
+                        knowledge.learn(prev_id, key=key_to_test, effect=f"fait basculer vers un autre ecran ({prev_id} -> nouvel ecran)")
                         new_entry, new_created = knowledge.ensure_screen(after_img)
+                        # Le nouvel ecran n'a encore fait l'objet d'AUCUN essai : on reinitialise
+                        # l'historique local pour que Mistral ne melange pas les touches de l'ancien
+                        # ecran avec celles du nouveau, et les conclusions ulterieures ne portant que
+                        # sur des touches sondees avant la bascule resteront attribuees a l'ancien.
                         entry = new_entry
                         known_text = UIKnowledge.format_for_prompt(entry)
-                        history.append(f"  -> changement d'ecran detecte ({prev_id} -> {entry['id']})")
+                        if entry["id"] not in screen_visits:
+                            screen_visits.append(entry["id"])
+                        probed_on.setdefault(entry["id"], set()).clear()
+                        history = [f"(changement d'ecran detecte : {prev_id} -> {entry['id']})"]
+                        history.append(f"(nouvel ecran {entry['id']} : aucun essai n'a encore ete fait dessus ; les essais precedents concernaient {prev_id})")
+                        img = after_img
+                        last_image = after_img
                         _log_event(
                             session_id,
-                            {"event": "screen_changed", "from_screen": prev_id, "to_screen": entry["id"], "new": new_created},
+                            {"event": "screen_changed", "from_screen": prev_id, "to_screen": entry["id"], "new": new_created, "key": key_to_test},
                         )
             except Exception:
                 pass
@@ -239,6 +317,12 @@ def explore_screen(
 
     # Si `first_key` est fourni par l'appelant (ex. action `probe` de chargen), sonder tout de suite sans gaspiller un appel Vision !
     fk = str(first_key or "").strip().lower()
+    if fk == "enter" and _screen_is_sensitive(
+        objective, known_text, (entry or {}).get("label") or "", *((entry or {}).get("notes") or [])
+    ):
+        fk = ""
+        history.append("touche 'enter' refusee (ecran sensible : sauvegarde/chargement/suppression/quitter, aucune validation exploratoire)")
+        _log_event(session_id, {"event": "key_refused", "attempt": 1, "key": "enter", "reason": "sensitive_screen"})
     if fk and fk in ALLOWED_KEYS and int(max_probes) >= 1 and not STOP_REQUEST_PATH.is_file():
         ok_first = _apply_probe(fk, 1)
         if not ok_first:
@@ -279,15 +363,22 @@ def explore_screen(
                 break
             continue
 
+        if STOP_REQUEST_PATH.is_file():
+            status = "STOPPED"
+            break
         thought = str(decision.get("thought") or "").strip()
         for item in _normalize_learned(decision.get("learned")):
-            learned_all.append(item)
-            if entry is not None:
+            # Attribution : la conclusion ne peut porter que sur un ecran ou la touche a reellement
+            # ete sondee. Une touche testee avant une bascule (ecran A) est enregistree sur A ;
+            # une touche jamais sondee n'est pas enregistree du tout (supposition, pas une mesure).
+            target_screen = _target_screen_for(item["key"])
+            if target_screen:
+                learned_all.append(item)
                 try:
-                    knowledge.learn(entry["id"], key=item["key"], effect=item["effect"])
+                    knowledge.learn(target_screen, key=item["key"], effect=item["effect"])
                 except Exception:
                     pass
-            _log_event(session_id, {"event": "learned", **item})
+                _log_event(session_id, {"event": "learned", **item, "screen": target_screen})
 
         next_key = str(decision.get("next_key") or "").strip().lower()
         if decision.get("done") or not next_key:
@@ -298,6 +389,17 @@ def explore_screen(
         if next_key not in ALLOWED_KEYS:
             history.append(f"essai {attempt} : touche '{next_key}' refusee (seuls fleches, enter, tab et 1..9 sont autorises)")
             _log_event(session_id, {"event": "key_refused", "attempt": attempt, "key": next_key})
+            continue
+        # Ecran critique (sauvegarde / chargement / suppression / quitter) : jamais d'enter
+        # exploratoire, pour ne pas ecraser ni supprimer une sauvegarde en sondant.
+        entry_notes = ((entry or {}).get("notes") or []) if entry is not None else []
+        entry_label = (entry or {}).get("label") or "" if entry is not None else ""
+        if next_key == "enter" and _screen_is_sensitive(objective, thought, known_text, entry_label, *entry_notes):
+            history.append(
+                f"essai {attempt} : touche 'enter' refusee (ecran sensible : sauvegarde/chargement/suppression/quitter, "
+                "aucune validation exploratoire autorisee)"
+            )
+            _log_event(session_id, {"event": "key_refused", "attempt": attempt, "key": "enter", "reason": "sensitive_screen"})
             continue
         if history and sum(1 for h in history if h.startswith(f"essai ") and f" {next_key} ->" in h) >= 2:
             history.append(f"essai {attempt} : touche '{next_key}' deja testee 2 fois sur cet ecran, choisis-en une autre")

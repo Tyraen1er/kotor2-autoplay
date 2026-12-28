@@ -17,5 +17,8 @@ Centre de reflexion secondaire de KotOR 2 Autoplay : devant un ecran ou un menu 
 - Ne jamais tester `esc` : il risque de quitter l'ecran a comprendre
 - Une seule touche par essai, jamais plus de 2 fois la meme sur un ecran
 - N'enregistrer que des conclusions issues d'une mesure, jamais une supposition
+- Chaque conclusion est attribuee a l'ecran ou la touche a reellement ete sondee ; jamais a l'ecran d'arrivee d'une bascule
+- Aucune touche `enter` exploratoire sur un menu de sauvegarde, de chargement, de suppression ou de sortie (correctif audit externe du 28/12/2026, point 5)
+- Sans capture fiable en mode reel : status `NO_SCREEN` et suspension de toute sonde clavier
 
 ## One-off tasks

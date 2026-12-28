@@ -1,4 +1,4 @@
-"""Détecteur déterministe de blocage (7 déclencheurs) pour nests/Joueur."""
+"""Détecteur déterministe de blocage (8 conditions) pour nests/Joueur."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 
 sys.dont_write_bytecode = True
 
+MAX_CONSECUTIVE_ERRORS = 2
 _MODAL_KEYWORDS = ("verrouill", "niveau", "level", "terminal", "code")
 _DR_BURST_RE = re.compile(r"\[(?:RD|R[ÉE]S)\]", re.IGNORECASE)
 _MOVE_ACTION_NAMES = {"navigate", "advance_scan", "move"}
@@ -40,7 +41,7 @@ def _action_is_movement(entry: Any) -> bool:
 
 
 class StuckDetector:
-    """Évalue les 7 déclencheurs d'escalade du Joueur vers le Resolveur."""
+    """Évalue les conditions d'escalade du Joueur vers le Resolveur / Sondeur."""
 
     def __init__(self) -> None:
         self._pos_history: list[tuple[float, float]] = []
@@ -76,11 +77,14 @@ class StuckDetector:
         feedback_lines: list[str] | str | None,
         combat_lines: list[str] | str | None,
         ui_mode: str,
-        error_count: int,
+        error_count: int = 0,
         expected_module: str | None = None,
         target_hp_history: list[int | None] | None = None,
         grace_active: bool = False,
         screen_known: bool | None = None,
+        *,
+        action_error_count: int | None = None,
+        llm_error_count: int | None = None,
     ) -> dict[str, str] | None:
         state = gs or {}
         actions = list(action_history or [])
@@ -110,12 +114,24 @@ class StuckDetector:
                 "Equipement",
             )
 
-        # 7. CONSECUTIVE_ERRORS (>= 2) -> Resolveur
-        if int(error_count or 0) >= 2:
+        # 7. CONSECUTIVE_ERRORS (>= MAX_CONSECUTIVE_ERRORS) : erreurs pilote ou erreurs LLM -> Resolveur
+        act_errs = int(action_error_count if action_error_count is not None else (error_count or 0))
+        llm_errs = int(llm_error_count or 0)
+        eff_errs = max(int(error_count or 0), act_errs, llm_errs)
+        if eff_errs >= MAX_CONSECUTIVE_ERRORS:
+            kind_label = (
+                f"{act_errs} échecs d'action pilote consécutifs"
+                if act_errs >= MAX_CONSECUTIVE_ERRORS
+                else (
+                    f"{llm_errs} erreurs LLM consécutives"
+                    if llm_errs >= MAX_CONSECUTIVE_ERRORS
+                    else f"{eff_errs} erreurs consécutives"
+                )
+            )
             return self._result(
                 "CONSECUTIVE_ERRORS",
                 "high",
-                f"{error_count} erreurs consécutives détectées dans la boucle Joueur.",
+                f"{kind_label} détectés dans la boucle Joueur.",
                 "Resolveur",
             )
 
@@ -137,25 +153,23 @@ class StuckDetector:
             self._last_module = cur_mod
 
         # 2. DIALOGUE_DETECTED -> Dialogues-Quetes
-        if mode == "DIALOGUE_OR_CUTSCENE" and not grace_active:
+        if (mode in ("DIALOGUE_OR_CUTSCENE", "DIALOGUE") or bool(state.get("dlg_active"))) and not grace_active:
             return self._result(
                 "DIALOGUE_DETECTED",
                 "medium",
-                "Mode dialogue ou cinématique détecté (letterbox / HUD masqué).",
+                "Mode dialogue ou cinématique détecté (dlg_active / letterbox / HUD masqué).",
                 "Dialogues-Quetes",
             )
 
-        # 2b. ECRAN HORS PARTIE -> Sondeur (ecran de creation / menu sans telemetrie non compris)
-        #     ou Resolveur (menu principal). Le jeu n'emet pas de telemetrie sur ces ecrans : l'absence
-        #     de valeur `ingame` y est normale, on ne peut donc pas exiger ingame is False.
-        if mode == "CHARGEN" and not grace_active and screen_known is not True:
+        # 2b. ECRAN HORS PARTIE -> Sondeur ou Resolveur
+        if mode in ("CHARGEN", "UNKNOWN_SCREEN") and not grace_active and screen_known is not True:
             return self._result(
                 "UNKNOWN_SCREEN",
                 "high",
                 "Écran hors partie sans télémétrie, non reconnu par la mémoire d'interface : commandes à élucider.",
                 "Sondeur",
             )
-        if mode == "MAIN_MENU" and state.get("ingame") is not True:
+        if mode == "MAIN_MENU" and state.get("ingame") is not True and state.get("in_game") is not True:
             return self._result(
                 "CHARGEN_OR_MAIN_MENU",
                 "high",
@@ -229,7 +243,6 @@ class StuckDetector:
                     "Regles-Jeu",
                 )
 
-        # Crise PV sur un compagnon actif (telemetry_dev v3) en plein combat
         if state.get("combat") and not grace_active:
             for comp in party_members:
                 if not isinstance(comp, dict):

@@ -1,14 +1,24 @@
 # Documentation — Pilote-Moteur
 
-Ce nid d'ingenierie Trieste est l'unique source de verite pour la couche bas niveau Windows, DirectInput, vision/diff, telemetrie `telemetry_dev` v3 et walkmesh (`driver/` et `core/kotor_io.py`). Il n'est **pas** un agent Mistral appele pendant le jeu (`ALL_NESTS`).
+Ce nid d'ingenierie Trieste est l'unique source de verite pour la couche bas niveau Windows, DirectInput, vision/diff, telemetrie `telemetry_dev` v3, cartes sectorisees et preparation de sauvegarde jetable (`driver/` et `core/kotor_io.py`). Il n'est **pas** un agent Mistral appele pendant le jeu (`ALL_NESTS`).
 
 ## Fichiers couverts
 
-- `driver/kotor2_driver.py` : facade principale (injection Win32/DirectInput, captures `mss`, `detect_ui_mode`, `scan_list_titles`, lecture `game_state.txt` / journaux, navigation walkmesh et macros UI).
-- `driver/kotor2_driver_server.py` : serveur HTTP `127.0.0.1:8081` sur le bureau interactif + thread de surveillance clavier global `F12` / `Pause` (`GetAsyncKeyState`).
-- `driver/sector_map.py` : extraction walkmesh `.wok`/`.are`/`.git` via PyKotor et grille sectorisee.
-- `driver/basalt_vision.py` : utilitaires image/encodage pour Basalt Vision.
-- `core/kotor_io.py` : lecture binaire rapide `.tlk`, `.2da`, `.jrl`, `.ifo` et patching `savenfo.res`.
+- `driver/kotor2_driver.py` : facade publique (re-export 100 % compatible + CLI `argparse`). Unifie `sys.modules["kotor2_driver"]` et `sys.modules["driver.kotor2_driver"]` sur le meme objet module.
+  - `driver/_win32_input.py` : DPI awareness, `SCANCODES`, `SendInput` Win32/DirectInput, bureau virtuel multi-ecran (`_move_cursor_abs`), gestion fenetres, interruption immediate (`StoppedByUser`, `is_stop_requested`, `interruptible_sleep`) et wrappers HTTP `:8081` (`resolve_remote_url(..., require_server=...)`, `do_*`).
+  - `driver/_vision_ui.py` : captures `mss`, crops HD, `detect_ui_mode`, `screen_change`, sonde clavier (`probe_key`) et planche-contact (`scan_list_titles`).
+  - `driver/_telemetry.py` : suivi incremental `combat_log.txt` / `feedback_log.txt` et lecture temps reel `game_state.txt` (`telemetry_dev` v3).
+  - `driver/_macros_nav.py` : `smart_step`, `heartbeat`, `navigate_to`, `advance_and_scan`, `run_combat_rounds`, `scale_coords_1024`, `read_save_last_module` et macros UI interruptibles (`run_ui_macro`, dont `quicksave` confirme par nouvelle ecriture de `SAVEGAME.sav` + 2 lectures stables).
+- `driver/kotor2_driver_server.py` : serveur HTTP `127.0.0.1:8081` sur le bureau interactif + thread de surveillance clavier global `F12` / `Pause` (`GetAsyncKeyState`, `_STOP_LOCK`, `hotkey_watcher_active` dans `/health`, `HTTP 423` sur toute sequence interrompue).
+- `driver/sector_map.py` : extraction de cartes sectorisees `.are`/`.git`/`.ifo` via PyKotor, calibration Carte (`M`), planification A*, cles d'instance stables `poi_key`, resolution stricte exact vs partiel avec `exclude_keys`/`substituted`/`ambiguous_candidates`, et chemin dynamique `KOTOR2_AREA_MAP_PATH`.
+- `driver/prepare_save.py` : clonage et patching securise (`savenfo.res`, `PARTYTABLE.res`, `SAVEGAME.sav`) exclusivement sur le slot jetable `000099 - TEST_AUTO` (`_assert_safe_target`).
+- `driver/basalt_vision.py` : utilitaires capture (DPI-aware en mode autonome) et encodage HTTP pour Basalt Vision.
+- `core/kotor_io.py` : lecture binaire read-only et caches disque `.tlk`, `.2da`, `.jrl`, `read_save_last_module` + `resolve_kotor_save_dir` (priorite au `LASTMODULE` lisible sur le nom du dossier), constantes `EQUIP_SLOTS_1024` et `capture_driver_crop_hd`.
+- `tests/test_pilote_moteur.py` : tests unitaires dedies au perimetre (multi-ecran/DPI, scaling & macros UI, timing Odyssey, P0 #1 `quicksave`/`LASTMODULE`, P0 #2 arret immediat, P1 #4 homonymes/`KOTOR2_AREA_MAP_PATH`, P1 #8 `require_server`, garde-fou `prepare_save`).
+
+## Architecture de la facade
+
+Les sous-modules `_win32_input`, `_vision_ui`, `_telemetry` et `_macros_nav` resolvent les appels inter-modules et constantes patchables (`GAME_STATE_FILE`, `STOP_REQUEST_PATH`, `do_click`, `do_press`, `read_game_state`, `user32`, etc.) via la facade `_facade()` (`sys.modules["driver.kotor2_driver"]`). Cela garantit que tout monkeypatch sur `kotor2_driver` ou `driver.kotor2_driver` reste transparent.
 
 ## Invariants critiques Windows & Moteur Odyssey (appris en live)
 

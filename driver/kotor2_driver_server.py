@@ -34,6 +34,9 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR)):
 from core.paths import STOP_REQUEST_PATH, ensure_runtime_dirs  # noqa: E402
 import kotor2_driver as drv  # noqa: E402
 
+# The server also runs as a script. Share its stop state with the input module.
+sys.modules.setdefault("kotor2_driver_server", sys.modules[__name__])
+
 STEAM_APP_URI = "steam://rungameid/208580"
 VK_PAUSE = 0x13
 VK_F12 = 0x7B
@@ -46,6 +49,7 @@ _STOP_STATE: dict[str, Any] = {
     "finalize": None,
 }
 _ACTIVE_INPUTS = {"count": 0, "lock": threading.Lock()}
+_HOTKEY_WATCHER_STATE: dict[str, Any] = {"running": False, "hotkeys": ["F12", "Pause"]}
 # Delai maximal d'attente de fin d'une injection en cours (macro, serie de touches...) avant la mise en securite.
 FINALIZE_WAIT_S = 4.0
 _INPUT_ROUTES = {
@@ -74,14 +78,16 @@ def trigger_emergency_stop(reason: str = "manual", finalize: bool = True) -> dic
     ensure_runtime_dirs()
     ts = time.strftime("%Y-%m-%dT%H:%M:%S")
     with _STOP_LOCK:
+        if finalize and _STOP_STATE["stopped"] and _STOP_STATE["finalize"] is None:
+            return {"ok": True, **_STOP_STATE}
         _STOP_STATE["stopped"] = True
         _STOP_STATE["reason"] = str(reason)
         _STOP_STATE["triggered_at"] = ts
         _STOP_STATE["finalize"] = None if finalize else {"skipped": True}
-    try:
-        STOP_REQUEST_PATH.write_text(f"{reason}\n{ts}\n", encoding="utf-8")
-    except OSError:
-        pass
+        try:
+            STOP_REQUEST_PATH.write_text(f"{reason}\n{ts}\n", encoding="utf-8")
+        except OSError:
+            pass
     print(f"\n[STOP] Arret propre declenche ({reason}) — injections clavier/souris bloquees.", flush=True)
     if finalize:
         threading.Thread(
@@ -126,7 +132,7 @@ def _finalize_stop(reason: str) -> None:
         try:
             gs = drv.read_game_state()
             if gs.get("paused") is False and drv.control_issue(gs) is None:
-                new = drv._set_pause(gs, True, "scan", None)
+                new = drv._set_pause(gs, True, "scan", None, finalize_stop=True)
                 result["repause"] = "paused" if new.get("paused") else "unconfirmed"
             else:
                 result["repause"] = "not_needed"
@@ -144,14 +150,16 @@ def _finalize_stop(reason: str) -> None:
 def clear_emergency_stop() -> dict[str, Any]:
     """Rearme le serveur pilote pour une nouvelle session."""
     with _STOP_LOCK:
+        if _active_inputs() or (_STOP_STATE["stopped"] and _STOP_STATE["finalize"] is None):
+            return {"ok": False, "error": "Arrêt en cours, réarmement refusé."}
+        try:
+            STOP_REQUEST_PATH.unlink(missing_ok=True)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
         _STOP_STATE["stopped"] = False
         _STOP_STATE["reason"] = ""
         _STOP_STATE["triggered_at"] = ""
         _STOP_STATE["finalize"] = None
-    try:
-        STOP_REQUEST_PATH.unlink(missing_ok=True)
-    except OSError:
-        pass
     return {"ok": True, "stopped": False}
 
 
@@ -162,24 +170,37 @@ def is_stop_requested() -> bool:
     return STOP_REQUEST_PATH.is_file()
 
 
+def _get_stop_snapshot() -> dict[str, Any]:
+    with _STOP_LOCK:
+        return {
+            "stopped": bool(_STOP_STATE["stopped"]),
+            "reason": str(_STOP_STATE.get("reason", "")),
+            "finalize": _STOP_STATE.get("finalize"),
+        }
+
+
 def _hotkey_watcher_loop(stop_event: threading.Event) -> None:
     """Surveille F12 et Pause globalement via GetAsyncKeyState (meme sous focus DirectInput)."""
     user32 = ctypes.windll.user32
     prev_f12 = False
     prev_pause = False
-    while not stop_event.is_set():
-        try:
-            f12_down = bool(user32.GetAsyncKeyState(VK_F12) & 0x8000)
-            pause_down = bool(user32.GetAsyncKeyState(VK_PAUSE) & 0x8000)
-            if f12_down and not prev_f12:
-                trigger_emergency_stop("hotkey:F12")
-            elif pause_down and not prev_pause:
-                trigger_emergency_stop("hotkey:Pause")
-            prev_f12 = f12_down
-            prev_pause = pause_down
-        except Exception:
-            pass
-        stop_event.wait(0.05)
+    _HOTKEY_WATCHER_STATE["running"] = True
+    try:
+        while not stop_event.is_set():
+            try:
+                f12_down = bool(user32.GetAsyncKeyState(VK_F12) & 0x8000)
+                pause_down = bool(user32.GetAsyncKeyState(VK_PAUSE) & 0x8000)
+                if f12_down and not prev_f12:
+                    trigger_emergency_stop("hotkey:F12")
+                elif pause_down and not prev_pause:
+                    trigger_emergency_stop("hotkey:Pause")
+                prev_f12 = f12_down
+                prev_pause = pause_down
+            except Exception:
+                pass
+            stop_event.wait(0.05)
+    finally:
+        _HOTKEY_WATCHER_STATE["running"] = False
 
 
 def check_desktop_access() -> dict[str, Any]:
@@ -203,6 +224,10 @@ def check_desktop_access() -> dict[str, Any]:
 
 
 def _json_response(handler: BaseHTTPRequestHandler, code: int, payload: dict[str, Any]) -> None:
+    # Un arrêt peut arriver pendant la dernière attente d'une requête déjà admise.
+    if code == 200 and handler.command == "POST" and urlparse(handler.path).path in _INPUT_ROUTES and is_stop_requested():
+        code = 423
+        payload = {"ok": False, "stopped": True, "stop_reason": drv.get_stop_reason()}
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
@@ -257,6 +282,7 @@ class DriverHandler(BaseHTTPRequestHandler):
                 fblog_exists = drv.FEEDBACK_LOG.exists()
                 fblog_size = drv.FEEDBACK_LOG.stat().st_size if fblog_exists else 0
                 desk = check_desktop_access()
+                stop_snap = _get_stop_snapshot()
                 _json_response(
                     self,
                     200,
@@ -264,10 +290,11 @@ class DriverHandler(BaseHTTPRequestHandler):
                         "status": "ok",
                         "service": "kotor2-driver",
                         "version": "2.3",
-                        "stopped": is_stop_requested(),
-                        "stop_reason": _STOP_STATE.get("reason", ""),
+                        "stopped": stop_snap["stopped"] or STOP_REQUEST_PATH.is_file(),
+                        "stop_reason": stop_snap["reason"],
                         "stop_hotkeys": ["F12", "Pause"],
-                        "stop_finalize": _STOP_STATE.get("finalize"),
+                        "hotkey_watcher_active": bool(_HOTKEY_WATCHER_STATE["running"]),
+                        "stop_finalize": stop_snap["finalize"],
                         "active_inputs": _active_inputs(),
                         **desk,
                         "window": win,
@@ -340,7 +367,30 @@ class DriverHandler(BaseHTTPRequestHandler):
                 return
 
             _json_response(self, 404, {"error": f"Route inconnue: {parsed.path}"})
+        except drv.StoppedByUser as exc:
+            _json_response(
+                self,
+                423,
+                {
+                    "ok": False,
+                    "stopped": True,
+                    "stop_reason": _get_stop_snapshot()["reason"] or str(exc) or "STOPPED_BY_USER",
+                    "error": str(exc),
+                },
+            )
         except Exception as exc:
+            if "STOPPED_BY_USER" in str(exc):
+                _json_response(
+                    self,
+                    423,
+                    {
+                        "ok": False,
+                        "stopped": True,
+                        "stop_reason": _get_stop_snapshot()["reason"] or "STOPPED_BY_USER",
+                        "error": str(exc),
+                    },
+                )
+                return
             _json_response(self, 500, {"error": str(exc)})
 
     def do_POST(self) -> None:
@@ -371,13 +421,14 @@ class DriverHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path in _INPUT_ROUTES and is_stop_requested():
+                stop_snap = _get_stop_snapshot()
                 _json_response(
                     self,
                     423,
                     {
                         "ok": False,
                         "stopped": True,
-                        "stop_reason": _STOP_STATE.get("reason") or "stop.request",
+                        "stop_reason": stop_snap["reason"] or "stop.request",
                         "error": "Arret propre actif (F12 / Pause) : injection bloquee.",
                     },
                 )
@@ -409,7 +460,8 @@ class DriverHandler(BaseHTTPRequestHandler):
                                 },
                             )
                             return
-                    time.sleep(0.5)
+                    if not drv.interruptible_sleep(0.5):
+                        raise drv.StoppedByUser(drv.get_stop_reason())
                 _json_response(
                     self,
                     504,
@@ -434,13 +486,14 @@ class DriverHandler(BaseHTTPRequestHandler):
                 drv.focus_kotor2()
                 sent = 0
                 for i in range(repeat):
-                    if i > 0 and is_stop_requested():
+                    if is_stop_requested():
                         _json_response(
                             self,
                             423,
                             {
                                 "ok": False,
                                 "stopped": True,
+                                "stop_reason": _get_stop_snapshot()["reason"] or "stop.request",
                                 "key": key,
                                 "sent": sent,
                                 "error": "Arret propre actif (F12 / Pause) : serie de touches interrompue.",
@@ -449,8 +502,20 @@ class DriverHandler(BaseHTTPRequestHandler):
                         return
                     drv.send_key(key, duration=hold, backend=backend)
                     sent += 1
-                    if i + 1 < repeat:
-                        time.sleep(delay)
+                    if i + 1 < repeat and not drv.interruptible_sleep(delay):
+                        _json_response(
+                            self,
+                            423,
+                            {
+                                "ok": False,
+                                "stopped": True,
+                                "stop_reason": _get_stop_snapshot()["reason"] or "stop.request",
+                                "key": key,
+                                "sent": sent,
+                                "error": "Arret propre actif (F12 / Pause) : serie de touches interrompue.",
+                            },
+                        )
+                        return
                 _json_response(
                     self,
                     200,
@@ -470,35 +535,29 @@ class DriverHandler(BaseHTTPRequestHandler):
                     backend=backend,
                     remote_url=None,
                 )
-                _json_response(self, 200, res)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/click":
-                win = drv.focus_kotor2()
                 norm = bool(body.get("norm", False))
                 x = float(body["x"])
                 y = float(body["y"])
-                cx = int(round(x * win["width"])) if norm else int(round(x))
-                cy = int(round(y * win["height"])) if norm else int(round(y))
-                sx = win["left"] + cx
-                sy = win["top"] + cy
                 button = str(body.get("button", "left"))
                 hold = float(body.get("hold", 0.08))
                 double = bool(body.get("double", False))
                 backend = str(body.get("backend", "scan"))
-                drv.send_click(sx, sy, button=button, hold=hold, double=double, backend=backend)
-                _json_response(
-                    self,
-                    200,
-                    {
-                        "ok": True,
-                        "client": [cx, cy],
-                        "screen": [sx, sy],
-                        "button": button,
-                        "double": double,
-                        "backend": backend,
-                    },
+                res = drv.do_click(
+                    x,
+                    y,
+                    norm=norm,
+                    button=button,
+                    hold=hold,
+                    double=double,
+                    backend=backend,
+                    remote_url=None,
                 )
+                res.setdefault("backend", backend)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/move":
@@ -528,7 +587,7 @@ class DriverHandler(BaseHTTPRequestHandler):
                     remote_url=None,
                     norm=norm,
                 )
-                _json_response(self, 200, res)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/heartbeat":
@@ -576,12 +635,13 @@ class DriverHandler(BaseHTTPRequestHandler):
                     x=body.get("x"),
                     y=body.get("y"),
                     stop_dist=float(body.get("stop_dist", 2.2)),
+                    exclude_keys=body.get("exclude_keys"),
                     max_seconds=float(body.get("max_seconds", 18.0)),
                     stop_on_combat=bool(body.get("stop_on_combat", True)),
                     backend=str(body.get("backend", "scan")),
                     remote_url=None,
                 )
-                _json_response(self, 200, res)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/advance_scan":
@@ -591,7 +651,7 @@ class DriverHandler(BaseHTTPRequestHandler):
                     backend=str(body.get("backend", "scan")),
                     remote_url=None,
                 )
-                _json_response(self, 200, res)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/combat_rounds":
@@ -612,7 +672,7 @@ class DriverHandler(BaseHTTPRequestHandler):
                     backend=str(body.get("backend", "scan")),
                     remote_url=None,
                 )
-                _json_response(self, 200, res)
+                _json_response(self, 423 if res.get("stopped") else 200, res)
                 return
 
             if parsed.path == "/probe":
@@ -668,7 +728,30 @@ class DriverHandler(BaseHTTPRequestHandler):
                 return
 
             _json_response(self, 404, {"error": f"Route inconnue: {parsed.path}"})
+        except drv.StoppedByUser as exc:
+            _json_response(
+                self,
+                423,
+                {
+                    "ok": False,
+                    "stopped": True,
+                    "stop_reason": _get_stop_snapshot()["reason"] or str(exc) or "STOPPED_BY_USER",
+                    "error": str(exc),
+                },
+            )
         except Exception as exc:
+            if "STOPPED_BY_USER" in str(exc):
+                _json_response(
+                    self,
+                    423,
+                    {
+                        "ok": False,
+                        "stopped": True,
+                        "stop_reason": _get_stop_snapshot()["reason"] or "STOPPED_BY_USER",
+                        "error": str(exc),
+                    },
+                )
+                return
             _json_response(self, 500, {"error": str(exc)})
 
 

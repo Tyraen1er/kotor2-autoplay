@@ -214,7 +214,8 @@ class SingleAgentLock:
         while True:
             if self._try_create_lock():
                 self._acquired = True
-                _safe_update_relay_lock_status(lock_held=True, active_agent=self.agent_name)
+                if self.lock_path == LOCK_FILE_PATH:
+                    _safe_update_relay_lock_status(lock_held=True, active_agent=self.agent_name)
                 return self
 
             info = self._read_lock_info()
@@ -261,7 +262,8 @@ class SingleAgentLock:
             pass
         finally:
             self._acquired = False
-            _safe_update_relay_lock_status(lock_held=False, active_agent=None)
+            if self.lock_path == LOCK_FILE_PATH:
+                _safe_update_relay_lock_status(lock_held=False, active_agent=None)
 
     def __enter__(self) -> "SingleAgentLock":
         return self.acquire()
@@ -407,9 +409,17 @@ class BasaltHTTPBackend:
                 body: Any = resp.json()
             except ValueError:
                 body = resp.text.strip()
-            return {"ok": resp.status_code == 200, "status_code": resp.status_code, "body": body}
+            http_ok = resp.status_code == 200
+            loaded = http_ok and isinstance(body, dict) and body.get("loaded") is True
+            return {
+                "ok": http_ok,
+                "loaded": loaded,
+                "loading": bool(http_ok and not loaded),
+                "status_code": resp.status_code,
+                "body": body,
+            }
         except Exception as exc:
-            return {"ok": False, "status_code": 0, "error": str(exc)}
+            return {"ok": False, "loaded": False, "loading": False, "status_code": 0, "error": str(exc)}
 
     def chat_json(
         self,
@@ -735,19 +745,57 @@ def build_backend(
     raise ValueError(f"Unknown backend_mode: {backend_mode!r}")
 
 
+def _is_basalt_model_ready(status: dict[str, Any]) -> bool:
+    if not status.get("ok"):
+        return False
+    if "loaded" in status:
+        return status.get("loaded") is True
+    body = status.get("body")
+    return isinstance(body, dict) and body.get("loaded") is True
+
+
 def start_basalt_server(
     config_path: Path | str = BASALT_CONFIG_PATH,
     wait_ready_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Launch Basalt server detached and wait until /health returns HTTP 200."""
+    """Launch Basalt server detached (if not reachable) and wait until model is actually loaded."""
     ensure_runtime_dirs()
     client = BasaltHTTPBackend()
     status = client.health()
-    if status.get("ok"):
+    if _is_basalt_model_ready(status):
         return {
             "started": False,
             "already_running": True,
+            "ready": True,
             "health": status,
+            "config_path": str(config_path),
+        }
+
+    # Serveur deja joignable mais modele encore en cours de chargement (loaded=False, ex. percent=12) :
+    # ne surtout pas lancer une 2e instance ; attendre la fin du chargement dans le delai imparti.
+    if status.get("ok"):
+        deadline = time.monotonic() + float(wait_ready_s)
+        last_health = status
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            last_health = client.health()
+            if _is_basalt_model_ready(last_health):
+                return {
+                    "started": False,
+                    "already_running": True,
+                    "ready": True,
+                    "waited_for_load": True,
+                    "health": last_health,
+                    "config_path": str(config_path),
+                }
+            if not last_health.get("ok"):
+                break
+        return {
+            "started": False,
+            "already_running": False,
+            "ready": False,
+            "loading": bool(last_health.get("ok") and not _is_basalt_model_ready(last_health)),
+            "health": last_health,
             "config_path": str(config_path),
         }
 
@@ -777,13 +825,14 @@ def start_basalt_server(
     _BASALT_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
 
     deadline = time.monotonic() + float(wait_ready_s)
-    last_health: dict[str, Any] = {"ok": False}
+    last_health = {"ok": False, "loaded": False}
     while time.monotonic() < deadline:
         last_health = client.health()
-        if last_health.get("ok"):
+        if _is_basalt_model_ready(last_health):
             return {
                 "started": True,
                 "already_running": False,
+                "ready": True,
                 "pid": proc.pid,
                 "health": last_health,
                 "log_file": str(_BASALT_LOG_FILE),
@@ -795,6 +844,8 @@ def start_basalt_server(
     return {
         "started": False,
         "already_running": False,
+        "ready": False,
+        "loading": bool(last_health.get("ok") and not _is_basalt_model_ready(last_health)),
         "pid": proc.pid,
         "health": last_health,
         "log_file": str(_BASALT_LOG_FILE),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import io
 import json
 import sys
@@ -24,6 +25,20 @@ import requests
 from PIL import Image, ImageDraw
 
 sys.dont_write_bytecode = True
+
+
+def _enable_dpi_awareness() -> None:
+    """Aligne Win32 (GetWindowRect) sur les pixels physiques comme mss en mode autonome."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_enable_dpi_awareness()
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:

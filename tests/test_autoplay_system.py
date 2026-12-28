@@ -25,7 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-BASALT_EXE = Path(r"D:\Basalt\basalt-v0.10.0-ampere.2-windows-x64\bin\basalt.exe")
+from tests import isolated_runtime  # noqa: F401
+from core.paths import BASALT_EXE
 
 NEST_NAMES = [
     "Organisateur",
@@ -69,39 +70,6 @@ def _load_tools_module(nest_name: str):
 
 
 class TestAutoplaySystem(unittest.TestCase):
-    _RUNTIME_GUARDED = (
-        "tactics_memory.json",
-        "ui_knowledge.json",
-        "latest_report.md",
-        "relay_status.json",
-        "latest_shot.png",
-    )
-
-    def setUp(self) -> None:
-        from core.paths import RUNTIME_DIR, SESSIONS_DIR
-
-        self._sessions_before = set(SESSIONS_DIR.iterdir()) if SESSIONS_DIR.is_dir() else set()
-        self._runtime_snapshots: dict[str, bytes | None] = {}
-        for fname in self._RUNTIME_GUARDED:
-            p = RUNTIME_DIR / fname
-            self._runtime_snapshots[fname] = p.read_bytes() if p.is_file() else None
-
-    def tearDown(self) -> None:
-        import shutil
-        from core.paths import RUNTIME_DIR, SESSIONS_DIR
-
-        if SESSIONS_DIR.is_dir():
-            for entry in set(SESSIONS_DIR.iterdir()) - getattr(self, "_sessions_before", set()):
-                if entry.is_dir():
-                    shutil.rmtree(entry, ignore_errors=True)
-        for fname, raw in getattr(self, "_runtime_snapshots", {}).items():
-            p = RUNTIME_DIR / fname
-            if raw is None:
-                p.unlink(missing_ok=True)
-            else:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(raw)
-
     def test_trieste_nests_compliance(self) -> None:
         nests_dir = REPO_ROOT / "nests"
         for name in NEST_NAMES:
@@ -377,17 +345,14 @@ class TestAutoplaySystem(unittest.TestCase):
                 shutil.rmtree(session_dir, ignore_errors=True)
 
     def test_autosave_area_transition_and_save_load_exclusion(self) -> None:
-        from core.paths import CLOUDSAVES_DIR, ensure_pykotor_path
+        from core.paths import ensure_pykotor_path
         from core.specialist_runner import load_nest_module
 
         ensure_pykotor_path()
-        from pykotor.resource.formats.gff import read_gff
+        from pykotor.resource.formats.gff import GFF, read_gff, write_gff
 
         auto_mod = load_nest_module("Joueur", "content/auto_save.py")
         AutoSaveManager = auto_mod.AutoSaveManager
-
-        real_nfo = CLOUDSAVES_DIR / "000007 - Game6" / "savenfo.res"
-        self.assertTrue(real_nfo.is_file(), f"savenfo.res de reference absent : {real_nfo}")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -395,7 +360,8 @@ class TestAutoplaySystem(unittest.TestCase):
             cloudsaves_dir = root / "cloudsaves"
             qs = cloudsaves_dir / "000000 - QUICKSAVE"
             qs.mkdir(parents=True)
-            (qs / "savenfo.res").write_bytes(real_nfo.read_bytes())
+            info = GFF()
+            info.root.set_string("LASTMODULE", "104PER")
             # Simuler aussi une save utilisateur protegee
             user_save = cloudsaves_dir / "000007 - Game6"
             user_save.mkdir(parents=True)
@@ -405,6 +371,11 @@ class TestAutoplaySystem(unittest.TestCase):
 
             def fake_quicksave() -> dict[str, Any]:
                 saves_triggered.append(1)
+                write_gff(info, qs / "savenfo.res")
+                sav = qs / "SAVEGAME.sav"
+                sav.write_bytes(b"fixture" * len(saves_triggered))
+                stamp = 1700000000 + len(saves_triggered)
+                os.utime(sav, (stamp, stamp))
                 return {"ok": True, "mtime_updated": True}
 
             mgr = AutoSaveManager(
@@ -1095,7 +1066,7 @@ class TestAutoplaySystem(unittest.TestCase):
                 STOP_REQUEST_PATH.write_text("stop\n", encoding="utf-8")
                 res_stop = orch.run(start_nest="Joueur", session_id=f"test_stop_{os.getpid()}")
                 self.assertEqual(res_stop["status"], "STOPPED_BY_USER")
-                self.assertFalse(STOP_REQUEST_PATH.exists())
+                self.assertEqual(STOP_REQUEST_PATH.read_text(encoding="utf-8"), "stop\n")
 
                 # 6. Kill-switch clavier global F12 / Pause dans kotor2_driver_server
                 import driver.kotor2_driver_server as drv_srv
@@ -1409,6 +1380,7 @@ class TestAutoplaySystem(unittest.TestCase):
                     responses={
                         "Joueur": [click] * 8,
                         "Sondeur": [
+                            {"thought": "Tester Bas", "next_key": "down"},
                             {
                                 "thought": "Bas change la ligne",
                                 "learned": [{"key": "down", "effect": "selectionne la ligne du dessous"}],
@@ -1428,7 +1400,7 @@ class TestAutoplaySystem(unittest.TestCase):
             events = [json.loads(line) for line in journal_lines]
             self.assertEqual([e["event"] for e in events].count("stagnation"), 1)
             self.assertEqual([e["event"] for e in events].count("sondeur_end"), 1)
-            self.assertEqual(adapter.probe_driver.probed, [])
+            self.assertEqual(adapter.probe_driver.probed, ["down"])
             self.assertIn("touche down -> selectionne la ligne du dessous", adapter.ui_knowledge.format_for_prompt(adapter.ui_knowledge.match(base)[0]))
             self.assertEqual(adapter.executed, ["click"] * 5)
 
@@ -1464,14 +1436,17 @@ class TestAutoplaySystem(unittest.TestCase):
             self.assertEqual(sw_drv.probed, ["enter"])
             self.assertEqual(len(sw_backend.prompts), 1, "first_key devait eviter un 1er appel Vision avant la sonde")
             self.assertIn("changement d'ecran detecte", "\n".join(sw_res["history"]))
-            # La conclusion 'down' doit etre rangee sous screen2, et 'enter' sous base !
+            # Seule Entree a ete testee sur le premier ecran.
             e_base = sw_know.match(base)[0]
             e_sc2 = sw_know.match(screen2)[0]
             self.assertIsNotNone(e_base)
             self.assertIsNotNone(e_sc2)
             self.assertNotEqual(e_base["id"], e_sc2["id"])
             self.assertIn("fait basculer", UIKnowledge.format_for_prompt(e_base))
-            self.assertIn("navigue ecran 2", UIKnowledge.format_for_prompt(e_sc2))
+            self.assertEqual(e_sc2["probes"], 0)
+            self.assertEqual(e_sc2["keys"], [])
+            self.assertFalse(UIKnowledge.is_trusted(e_sc2))
+            self.assertEqual(UIKnowledge.format_for_prompt(e_sc2), "")
 
             # 7. motif_repetition filtre par module (pas de faux BLOCKED entre modules distincts)
             solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
@@ -1580,7 +1555,7 @@ class TestAutoplaySystem(unittest.TestCase):
                 max_steps=3,
                 driver_adapter=HudAdapter(),
             )
-            self.assertEqual(rep.status, "DONE")
+            self.assertEqual(rep.status, "STOPPED_BY_USER")
             self.assertEqual(rep.to_nest, "Organisateur")
             self.assertEqual(executed, [])
 

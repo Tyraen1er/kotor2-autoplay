@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,16 +32,45 @@ from core.ui_knowledge import UIKnowledge  # noqa: E402
 from exploration_tracker import ExplorationTracker  # noqa: E402
 from levelup_controller import LevelUpController  # noqa: E402
 from npc_tracker import NpcInteractionTracker  # noqa: E402
-from stuck_detector import StuckDetector  # noqa: E402
+from stuck_detector import MAX_CONSECUTIVE_ERRORS, StuckDetector  # noqa: E402
 
 PROMPT_PATH = NEST_DIR / "documentation" / "prompt_mistral.md"
 MANUAL_PATH = NEST_DIR / "documentation" / "manuel_jeu_llm.md"
 MAX_DIRECTIVE_LINES = 12
-VISION_MAX_WIDTH = 768  # a 512 px, Mistral rate 5 chiffres sur 6 et deforme des mots (test de lecture du 26/12/2026)
+VISION_MAX_WIDTH = 768
 PLAYER_JOURNAL_NAME = "player_actions.jsonl"
 MAX_SONDEUR_ESCALATIONS_PER_TURN = 2
+DIRECTIVE_UNBLOCK_DIST_M = 1.5
 _SECTOR_MAP_CACHE: dict[str, tuple[int, Any]] = {}
 _UI_KNOWLEDGE = UIKnowledge()
+
+_LOOT_CONFIRM_KEYWORDS = (
+    "objet obtenu",
+    "objets obtenus",
+    "item acquired",
+    "items acquired",
+    "crédits",
+    "credits",
+    "composants",
+    "vide",
+    "rien d'utile",
+)
+_PROGRESS_FEEDBACK_KEYWORDS = (
+    "journal",
+    "quête",
+    "quete",
+    "expérience",
+    "experience",
+    "xp",
+    "déverrouill",
+    "deverrouill",
+    "objet obtenu",
+    "objets obtenus",
+)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _count_session_sondeur_turns(session_id: str) -> int:
@@ -52,23 +83,29 @@ def _count_session_sondeur_turns(session_id: str) -> int:
         return 0
 
 
-def _ui_knowledge_brief(img: Any) -> str:
+def _ui_knowledge_brief(img: Any, uk: UIKnowledge | None = None) -> str:
     """Ce que le Sondeur a deja conclu sur l'ecran affiche (vide si ecran inconnu ou sans capture)."""
     if img is None:
         return ""
     try:
-        entry, _dist = _UI_KNOWLEDGE.match(img)
+        entry, _dist = (uk or _UI_KNOWLEDGE).match(img)
     except Exception:
         return ""
     return UIKnowledge.format_for_prompt(entry)
 
 
-def log_player_event(session_id: str, payload: dict[str, Any]) -> None:
-    """Trace un evenement du Joueur dans logs/sessions/<session_id>/player_actions.jsonl (best-effort)."""
+def log_player_event(
+    session_id: str,
+    payload: dict[str, Any],
+    *,
+    sessions_dir: Path | None = None,
+) -> None:
+    """Trace un evenement du Joueur dans <sessions_dir>/<session_id>/player_actions.jsonl (ISO-8601 avec fuseau)."""
     try:
-        out_dir = SESSIONS_DIR / str(session_id)
+        base = Path(sessions_dir) if sessions_dir is not None else SESSIONS_DIR
+        out_dir = base / str(session_id)
         out_dir.mkdir(parents=True, exist_ok=True)
-        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **payload}
+        rec = {"ts": _now_iso(), **payload}
         with (out_dir / PLAYER_JOURNAL_NAME).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
     except Exception:
@@ -104,7 +141,7 @@ def _get_cached_area_map(module_name: str) -> Any | None:
     try:
         import sector_map as sm_mod
 
-        map_file = sm_mod.DEFAULT_MAP_JSON
+        map_file = sm_mod.get_default_map_json() if hasattr(sm_mod, "get_default_map_json") else sm_mod.DEFAULT_MAP_JSON
         if map_file.is_file():
             mtime_ns = map_file.stat().st_mtime_ns
             cached = _SECTOR_MAP_CACHE.get(cur_mod)
@@ -128,6 +165,8 @@ def _build_sector_map_brief(gs: dict[str, Any] | None, exploration_tracker: Expl
     cur_mod = str(gs.get("module") or "").strip().lower()
     amap = _get_cached_area_map(cur_mod)
     if amap is None:
+        if exploration_tracker is not None:
+            return exploration_tracker.format_prompt_brief(cur_mod)
         return ""
     try:
         px, py = gs.get("x"), gs.get("y")
@@ -249,6 +288,60 @@ def _build_user_prompt(
     return "\n\n".join(blocks)
 
 
+def _is_dialogue_active(gs: dict[str, Any] | None, ui_mode: str) -> bool:
+    mode = (ui_mode or "").strip().upper()
+    return mode in ("DIALOGUE", "DIALOGUE_OR_CUTSCENE") or bool((gs or {}).get("dlg_active"))
+
+
+def _norm_ui_mode_for_invariant(ui_mode: str, gs: dict[str, Any] | None = None) -> str:
+    if _is_dialogue_active(gs, ui_mode):
+        return "DIALOGUE"
+    return (ui_mode or "HUD_INGAME").strip().upper()
+
+
+def _decision_invariants(gs: dict[str, Any] | None, ui_mode: str) -> dict[str, Any]:
+    state = gs or {}
+    ingame_val = state.get("ingame") if "ingame" in state else state.get("in_game")
+    norm_mode = _norm_ui_mode_for_invariant(ui_mode, state)
+    return {
+        "module": str(state.get("module") or "").strip().lower(),
+        "ui_mode": norm_mode,
+        "dlg_active": _is_dialogue_active(state, ui_mode),
+        "combat": bool(state.get("combat")),
+        # Sur un ecran modal (MODAL_GUI), Odyssey cesse de rafraichir game_state.txt apres 3 s :
+        # ne pas invalider une decision valide pour une simple expiration de `fresh` hors HUD_INGAME.
+        "fresh": state.get("fresh") if norm_mode == "HUD_INGAME" else None,
+        "paused": state.get("paused"),
+        "target": (state.get("target_valid"), state.get("target_name"), state.get("target_id")),
+        "ingame": bool(ingame_val) if ingame_val is not None else None,
+    }
+
+
+def _can_pause_hud_ingame(gs: dict[str, Any] | None, ui_mode: str) -> bool:
+    """Vrai uniquement si le jeu est en HUD_INGAME controlable, télémétrie fraîche, non pausé et pause permise."""
+    if not gs:
+        return False
+    if (ui_mode or "").strip().upper() != "HUD_INGAME":
+        return False
+    if gs.get("fresh") is not True:
+        return False
+    age_s = gs.get("age_s")
+    if age_s is not None and float(age_s) > 0.8:
+        return False
+    ingame_val = gs.get("ingame") if "ingame" in gs else gs.get("in_game")
+    if ingame_val is not True:
+        return False
+    if gs.get("leader_valid") is not True:
+        return False
+    if gs.get("hud_visible") is not True:
+        return False
+    if bool(gs.get("dlg_active")):
+        return False
+    if gs.get("paused") is not False:
+        return False
+    return gs.get("pause_mask") == 0
+
+
 def _safe_pause_and_capture(
     driver_mod: Any,
     remote_url: str | None,
@@ -258,9 +351,8 @@ def _safe_pause_and_capture(
     screenshot_path = ""
     try:
         gs = driver_mod.read_game_state()
-        if gs.get("fresh") and gs.get("ingame") and gs.get("paused") is False:
-            if not (int(gs.get("pause_mask") or 0) & ~2):
-                driver_mod.do_press("space", hold=0.08, remote_url=remote_url)
+        if _can_pause_hud_ingame(gs, "HUD_INGAME"):
+            driver_mod._set_pause(gs, True, "scan", remote_url)
     except Exception:
         pass
     try:
@@ -280,43 +372,62 @@ def _safe_pause_and_capture(
     return screenshot_path
 
 
-def _execute_live_action(driver_mod: Any, action: str, args: dict[str, Any], remote_url: str | None) -> dict[str, Any]:
+def _execute_live_action(
+    driver_mod: Any,
+    action: str,
+    args: dict[str, Any],
+    remote_url: str | None,
+    *,
+    exclude_keys: set[str] | None = None,
+) -> dict[str, Any]:
     act = action.strip().lower()
     if act == "press":
-        driver_mod.do_press(
+        res = driver_mod.do_press(
             str(args.get("key", "e")),
             hold=float(args.get("hold", 0.08)),
             repeat=int(args.get("repeat", 1)),
             delay=float(args.get("delay", 0.12)),
             remote_url=remote_url,
         )
+        if isinstance(res, dict):
+            if "ok" not in res and not res.get("stopped"):
+                res = {"ok": True, **res}
+            return res
         return {"ok": True}
     if act == "click":
-        return driver_mod.do_click(
+        res = driver_mod.do_click(
             float(args.get("x", 512)),
             float(args.get("y", 384)),
             button=str(args.get("button", "left")),
             double=bool(args.get("double", False)),
             remote_url=remote_url,
         )
+        return res if isinstance(res, dict) else {"ok": True}
     if act == "step":
         return driver_mod.smart_step(
             duration=float(args.get("duration", 2.5)),
             remote_url=remote_url,
         )
     if act == "wait":
-        import time
-
-        time.sleep(min(10.0, max(0.1, float(args.get("seconds", 1.5)))))
+        dur = min(10.0, max(0.1, float(args.get("seconds", 1.5))))
+        if hasattr(driver_mod, "interruptible_sleep"):
+            completed = driver_mod.interruptible_sleep(dur)
+            if not completed:
+                return {"ok": False, "stopped": True, "stop_reason": "STOPPED_BY_USER"}
+        else:
+            time.sleep(dur)
         return {"ok": True}
     if act == "navigate":
-        return driver_mod.navigate_to(
-            target=args.get("target"),
-            x=args.get("x"),
-            y=args.get("y"),
-            max_seconds=float(args.get("max_seconds", 18.0)),
-            remote_url=remote_url,
-        )
+        nav_kwargs: dict[str, Any] = {
+            "target": args.get("target"),
+            "x": args.get("x"),
+            "y": args.get("y"),
+            "max_seconds": float(args.get("max_seconds", 18.0)),
+            "remote_url": remote_url,
+        }
+        if exclude_keys:
+            nav_kwargs["exclude_keys"] = exclude_keys
+        return driver_mod.navigate_to(**nav_kwargs)
     if act == "advance_scan":
         return driver_mod.advance_and_scan(
             max_seconds=float(args.get("seconds", 5.0)),
@@ -334,19 +445,21 @@ def _execute_live_action(driver_mod: Any, action: str, args: dict[str, Any], rem
             remote_url=remote_url,
         )
     if act == "scroll":
-        return driver_mod.do_scroll(
+        res = driver_mod.do_scroll(
             int(args.get("clicks", -3)),
             x=args.get("x"),
             y=args.get("y"),
             remote_url=remote_url,
         )
+        return res if isinstance(res, dict) else {"ok": True}
     if act == "type_text":
-        return driver_mod.do_type_text(
+        res = driver_mod.do_type_text(
             str(args.get("text", "")),
             delay=float(args.get("delay", 0.05)),
             clear_first=bool(args.get("clear_first", False)),
             remote_url=remote_url,
         )
+        return res if isinstance(res, dict) else {"ok": True}
     if act == "macro":
         return driver_mod.run_ui_macro(
             str(args.get("name", "")),
@@ -354,6 +467,152 @@ def _execute_live_action(driver_mod: Any, action: str, args: dict[str, Any], rem
             remote_url=remote_url,
         )
     raise ValueError(f"Action inconnue : {action!r}")
+
+
+def _action_target_desc(act_name: str, act_args: dict[str, Any], res_dict: dict[str, Any]) -> str:
+    goal = res_dict.get("goal") if isinstance(res_dict.get("goal"), dict) else {}
+    if act_name == "navigate":
+        if act_args.get("target") is not None:
+            return str(act_args.get("target"))
+        if act_args.get("x") is not None and act_args.get("y") is not None:
+            return f"({act_args.get('x')},{act_args.get('y')})"
+        if goal.get("poi_key") or goal.get("tag") or goal.get("label"):
+            return str(goal.get("poi_key") or goal.get("tag") or goal.get("label"))
+    for k in ("target", "name", "key", "text"):
+        if act_args.get(k) is not None and str(act_args.get(k)) != "":
+            return str(act_args.get(k))
+    if "x" in act_args and "y" in act_args:
+        return f"({act_args.get('x')},{act_args.get('y')})"
+    return ""
+
+
+def _classify_action_outcome(
+    act_name: str,
+    act_args: dict[str, Any],
+    raw_res: Any,
+    exc: BaseException | None = None,
+) -> dict[str, Any]:
+    """Unifie l'interpretation des retours du pilote live et du driver_adapter.
+
+    Retourne un dict avec `kind` parmi:
+      - `"stopped"` : arret utilisateur F12 / HTTP 423 / stop.request -> STOPPED_BY_USER
+      - `"interrupted"` : interruption legitime (COMBAT / DIALOGUE pendant navigate) -> couper lot sans erreur technique
+      - `"error"` : echec d'execution (exception, ok=False, TIMEOUT, TARGET_NOT_FOUND, STUCK, etc.)
+      - `"ok"` : succes effectif
+    """
+    res_dict: dict[str, Any] = raw_res if isinstance(raw_res, dict) else {}
+    target_desc = _action_target_desc(act_name, act_args, res_dict)
+
+    if STOP_REQUEST_PATH.is_file():
+        return {"kind": "stopped", "stop_reason": "STOPPED_BY_USER", "reason": "stop.request actif", "target": target_desc}
+
+    if exc is not None:
+        http_code = getattr(getattr(exc, "response", None), "status_code", None)
+        exc_txt = str(exc)
+        if (
+            exc.__class__.__name__ == "StoppedByUser"
+            or http_code == 423
+            or "HTTP 423" in exc_txt.upper()
+            or "423 CLIENT ERROR" in exc_txt.upper()
+            or "STOPPED_BY_USER" in exc_txt.upper()
+        ):
+            return {"kind": "stopped", "stop_reason": "STOPPED_BY_USER", "reason": exc_txt or "HTTP 423", "target": target_desc}
+        return {
+            "kind": "error",
+            "stop_reason": "EXCEPTION",
+            "reason": f"{exc.__class__.__name__}: {exc_txt}",
+            "target": target_desc,
+        }
+
+    sr_raw = str(res_dict.get("stop_reason") or "").strip()
+    sr_up = sr_raw.upper()
+    st_up = str(res_dict.get("status") or "").strip().upper()
+    if (
+        res_dict.get("stopped") is True
+        or res_dict.get("http_status") == 423
+        or res_dict.get("status_code") == 423
+        or st_up in ("STOPPED", "STOPPED_BY_USER")
+        or sr_up in ("STOPPED", "STOPPED_BY_USER")
+        or sr_raw.lower().startswith("hotkey:")
+    ):
+        return {
+            "kind": "stopped",
+            "stop_reason": sr_raw or "STOPPED_BY_USER",
+            "reason": str(res_dict.get("error") or res_dict.get("reason") or sr_raw or "STOPPED_BY_USER"),
+            "target": target_desc,
+        }
+
+    if act_name == "navigate" and isinstance(raw_res, dict):
+        ok_flag = res_dict.get("ok", True)
+        end_gs = res_dict.get("game_state") if isinstance(res_dict.get("game_state"), dict) else {}
+        if ok_flag is True and (sr_up == "ARRIVED" or (not sr_up and "stop_reason" not in res_dict)):
+            return {"kind": "ok", "stop_reason": "ARRIVED", "reason": "", "target": target_desc}
+
+        # Interruption legitime par COMBAT ou DIALOGUE (couper le lot pour reobserver sans presser r)
+        is_combat_or_dlg_sr = sr_up in (
+            "COMBAT",
+            "COMBAT_OR_AUTOPAUSE",
+            "DIALOGUE",
+            "DIALOGUE_OR_CUTSCENE",
+            "INTERACTION",
+        ) or (sr_up == "HUD_HIDDEN" and bool(end_gs.get("dlg_active")))
+        if is_combat_or_dlg_sr:
+            explicitly_inactive = (
+                ok_flag is False
+                and bool(end_gs)
+                and end_gs.get("combat") is False
+                and end_gs.get("dlg_active") is False
+            )
+            if not explicitly_inactive:
+                return {
+                    "kind": "interrupted",
+                    "stop_reason": sr_up or "INTERRUPTED",
+                    "reason": f"Navigation interrompue par {sr_up or 'evenement moteur'} avant arrivee",
+                    "target": target_desc,
+                }
+
+        err_reason = str(
+            res_dict.get("error")
+            or res_dict.get("reason")
+            or (f"Navigation non aboutie (stop_reason={sr_up})" if sr_up else "Navigation en echec (ok=False)")
+        )
+        return {
+            "kind": "error",
+            "stop_reason": sr_up or "NAVIGATION_FAILED",
+            "reason": err_reason,
+            "target": target_desc,
+        }
+
+    if isinstance(raw_res, dict) and res_dict.get("ok") is False:
+        err_reason = str(res_dict.get("error") or res_dict.get("reason") or sr_raw or "Action retourne ok=False")
+        return {
+            "kind": "error",
+            "stop_reason": sr_up or "ACTION_FAILED",
+            "reason": err_reason,
+            "target": target_desc,
+        }
+
+    return {"kind": "ok", "stop_reason": sr_up or "OK", "reason": "", "target": target_desc}
+
+
+def _format_navigate_notes(exec_res: dict[str, Any]) -> str:
+    """Extrait poi_key, substituted et ambiguous_candidates d'un retour navigate_to pour le prompt suivant."""
+    g_info = exec_res.get("goal") if isinstance(exec_res.get("goal"), dict) else {}
+    notes: list[str] = []
+    pkey = str(exec_res.get("poi_key") or g_info.get("poi_key") or "").strip()
+    if pkey:
+        notes.append(f"poi_key={pkey}")
+    substituted = bool(exec_res.get("substituted") or g_info.get("substituted"))
+    if substituted:
+        notes.append("substituted=True")
+    amb = exec_res.get("ambiguous_candidates")
+    if not amb and isinstance(g_info.get("ambiguous_candidates"), list):
+        amb = g_info.get("ambiguous_candidates")
+    if isinstance(amb, list) and amb:
+        preview = ", ".join(str(x) for x in amb[:4])
+        more = f" (+{len(amb) - 4})" if len(amb) > 4 else ""
+        notes.append(f"ambiguous_candidates=[{preview}{more}]")
+    return (" | " + " | ".join(notes)) if notes else ""
 
 
 def _call_backend_json(
@@ -392,8 +651,10 @@ def run_player_turn(
     driver_adapter: Any = None,
     goal: str = "Explorer et progresser de maniere autonome dans KotOR 2.",
     continuous: bool = False,
+    *,
+    tactics_memory: TacticsMemory | None = None,
 ) -> HandoffReport:
-    """Exécute un tour du Joueur jusqu'à DONE, ESCALATE (StuckDetector ou Mistral), ou max_steps."""
+    """Exécute un tour du Joueur jusqu'à DONE, ESCALATE (StuckDetector ou Mistral), STOPPED_BY_USER ou max_steps."""
     system_prompt = _load_system_prompt()
     directive, directive_ttl_remaining = _extract_directive_and_ttl(input_report)
     incoming_from = (
@@ -404,12 +665,13 @@ def run_player_turn(
         if input_report is not None
         else ""
     )
-    tactics_mem = TacticsMemory()
+    has_resolveur_directive = bool(directive and incoming_inc_id and incoming_from == "Resolveur")
+    tactics_mem = tactics_memory or getattr(driver_adapter, "tactics_memory", None) or TacticsMemory()
     outcome_reported = False
 
     def _report_directive_outcome(succeeded: bool, note: str = "") -> None:
         nonlocal outcome_reported
-        if outcome_reported or not incoming_inc_id or incoming_from != "Resolveur":
+        if outcome_reported or not has_resolveur_directive:
             return
         outcome_reported = True
         try:
@@ -423,9 +685,23 @@ def run_player_turn(
         else 0
     )
     detector = StuckDetector()
-    auto_saver = AutoSaveManager(session_id=session_id, create_named_save=not dry_run, max_periodic_saves=20)
-    npc_tracker = NpcInteractionTracker(session_id=session_id)
-    exploration_tracker = ExplorationTracker(session_id=session_id)
+    sessions_dir_override = getattr(driver_adapter, "sessions_dir", None)
+    ui_knowledge_inst = getattr(driver_adapter, "ui_knowledge", None) or _UI_KNOWLEDGE
+
+    def _emit_event(payload: dict[str, Any]) -> None:
+        log_player_event(session_id, payload, sessions_dir=sessions_dir_override)
+
+    auto_saver = AutoSaveManager(
+        session_id=session_id,
+        sessions_dir=sessions_dir_override,
+        create_named_save=not dry_run and driver_adapter is None,
+        max_periodic_saves=20,
+    )
+    npc_tracker = NpcInteractionTracker(session_id=session_id, sessions_dir=sessions_dir_override)
+    exploration_tracker = (
+        getattr(driver_adapter, "exploration_tracker", None)
+        or ExplorationTracker(session_id=session_id, sessions_dir=sessions_dir_override)
+    )
 
     use_live_driver = (not dry_run) and (driver_adapter is None)
     driver_mod: Any = None
@@ -444,7 +720,8 @@ def run_player_turn(
     action_labels: list[str] = []
     pending_combat_chunks: list[str] = []
     pending_feedback_chunks: list[str] = []
-    error_count = 0
+    llm_error_count = 0
+    action_error_count = 0
     unknown_screen_escalations = 0
     chargen_attempted = False
     dialogue_attempted = False
@@ -455,21 +732,257 @@ def run_player_turn(
     last_gs: dict[str, Any] = {}
     last_ui_mode = "HUD_INGAME"
     last_shot_path = ""
+    prefetched_obs: dict[str, Any] | None = None
 
-    def _stopped_report(step_idx: int) -> HandoffReport:
-        log_player_event(session_id, {"hop": next_seq, "type": "stop", "step": step_idx})
+    # Suivi de progression sous directive Resolveur (ne JAMAIS valider sur simple expiration du TTL)
+    directive_baseline: dict[str, Any] | None = None
+    directive_actions_succeeded = 0
+    directive_action_errors = 0
+    directive_progression_note = ""
+
+    # Separation stricte arrivee / interaction tentee / resultat confirme (P1 #4)
+    arrived_poi: dict[str, Any] | None = None
+    pending_interaction_poi: dict[str, Any] | None = None
+    pending_interaction_module = ""
+    pending_interaction_gui_panels = 0
+
+    def _stopped_report(step_idx: int, reason_detail: str = "") -> HandoffReport:
+        _emit_event(
+            {"hop": next_seq, "type": "stop", "step": step_idx, **({"detail": reason_detail} if reason_detail else {})},
+        )
         return HandoffReport(
             session_id=session_id,
             seq=next_seq,
             from_nest="Joueur",
             to_nest="Organisateur",
-            status="DONE",
-            reason="Arrêt propre demandé (stop.request).",
-            summary_md="Session arrêtée proprement à la demande de l'utilisateur (`logs/runtime/stop.request`).",
+            status="STOPPED_BY_USER",
+            reason=reason_detail or "Arrêt propre demandé par l'utilisateur (STOPPED_BY_USER).",
+            summary_md="Session arrêtée proprement à la demande de l'utilisateur (`STOPPED_BY_USER`).",
             game_state=last_gs,
         )
 
-    for step_idx in range(1, max(1, int(max_steps)) + 1):
+    def _confirm_pending_interaction(
+        cur_gs: dict[str, Any],
+        cur_ui_mode: str,
+        fb_text: str,
+    ) -> None:
+        """Valide mark_looted ou mark_spoken uniquement lorsque l'etat relu confirme l'interaction."""
+        nonlocal pending_interaction_poi
+        if pending_interaction_poi is None:
+            return
+        poi = pending_interaction_poi
+        mod = pending_interaction_module or str(cur_gs.get("module") or "").strip().lower()
+        p_kind = str(poi.get("kind") or "").strip().lower()
+        fb_low_local = (fb_text or "").lower()
+
+        if "verrouill" in fb_low_local and mod:
+            exploration_tracker.mark_locked(mod, poi=poi)
+            pending_interaction_poi = None
+            return
+
+        if p_kind == "npc":
+            if _is_dialogue_active(cur_gs, cur_ui_mode) and mod:
+                exploration_tracker.mark_spoken(mod, poi=poi)
+                npc_id = str(poi.get("tag") or poi.get("resref") or poi.get("name") or "")
+                if npc_id:
+                    npc_tracker.mark_spoken(mod, npc_id, poi=poi)
+            pending_interaction_poi = None
+            return
+
+        if p_kind in ("container", "workbench"):
+            cur_panels = int(cur_gs.get("gui_panels") or 0)
+            modal_opened = (
+                (cur_ui_mode or "").strip().upper() == "MODAL_GUI"
+                or _is_dialogue_active(cur_gs, cur_ui_mode)
+                or cur_panels > pending_interaction_gui_panels
+            )
+            loot_msg = any(kw in fb_low_local for kw in _LOOT_CONFIRM_KEYWORDS)
+            if (modal_opened or loot_msg) and mod:
+                exploration_tracker.mark_looted(mod, poi=poi)
+            pending_interaction_poi = None
+
+    def _evaluate_directive_progression(
+        cur_gs: dict[str, Any],
+        cur_ui_mode: str,
+        fb_text: str,
+    ) -> None:
+        """Verifie si un resultat concret de progression a ete observe depuis la reception de la directive."""
+        nonlocal directive_progression_note
+        if (
+            not has_resolveur_directive
+            or outcome_reported
+            or directive_baseline is None
+            or directive_actions_succeeded <= 0
+            or directive_action_errors > 0
+            or action_error_count > 0
+        ):
+            return
+        cur_mod = str(cur_gs.get("module") or "").strip().lower()
+        base_mod = str(directive_baseline.get("module") or "")
+        if base_mod and cur_mod and cur_mod != "dry_run" and cur_mod != base_mod:
+            directive_progression_note = f"changement de module observe ({base_mod} -> {cur_mod})"
+        elif not directive_baseline.get("dlg_active") and _is_dialogue_active(cur_gs, cur_ui_mode):
+            directive_progression_note = "ouverture de dialogue observee"
+        elif (
+            directive_baseline.get("ui_mode") not in ("", "HUD_INGAME")
+            and (cur_ui_mode or "").strip().upper() == "HUD_INGAME"
+            and (cur_gs.get("ingame") is True or cur_gs.get("in_game") is True)
+        ):
+            directive_progression_note = f"sortie d'ecran {directive_baseline.get('ui_mode')} vers HUD_INGAME"
+        elif any(kw in (fb_text or "").lower() for kw in _PROGRESS_FEEDBACK_KEYWORDS):
+            directive_progression_note = "avancement journal/XP/interaction observe"
+        elif (
+            directive_baseline.get("pos") is not None
+            and cur_gs.get("x") is not None
+            and cur_gs.get("y") is not None
+        ):
+            bx, by = directive_baseline["pos"]
+            moved = math.hypot(float(cur_gs["x"]) - bx, float(cur_gs["y"]) - by)
+            if moved >= DIRECTIVE_UNBLOCK_DIST_M:
+                directive_progression_note = f"deblocage spatial observe ({moved:.2f} m)"
+
+        if directive_progression_note:
+            _report_directive_outcome(True, note=directive_progression_note)
+
+    def _peek_fresh_post_action_state() -> tuple[dict[str, Any], str, str] | None:
+        """Relit l'etat immediatement apres une action si le pilote ou l'adaptateur expose un accesseur d'etat."""
+        if use_live_driver:
+            gs_now = driver_mod.read_game_state()
+            diffs_now = driver_mod.diff_all_logs(advance=True)
+            c_now = str(diffs_now.get("combat_log", "") or "").strip()
+            f_now = str(diffs_now.get("feedback_log", "") or "").strip()
+            if c_now:
+                pending_combat_chunks.append(c_now)
+            if f_now:
+                pending_feedback_chunks.append(f_now)
+            img_now = None
+            try:
+                img_now = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+            except Exception:
+                pass
+            mode_now = driver_mod.detect_ui_mode(gs_now, img_now)
+            return gs_now, mode_now, f_now
+        if driver_adapter is not None:
+            for getter_name in ("get_state", "read_state"):
+                getter = getattr(driver_adapter, getter_name, None)
+                if callable(getter):
+                    raw_st = getter() or {}
+                    if isinstance(raw_st, dict) and ("game_state" in raw_st or "gs" in raw_st or "ui_mode" in raw_st):
+                        gs_now = dict(raw_st.get("game_state") or raw_st.get("gs") or {})
+                        mode_now = str(raw_st.get("ui_mode") or last_ui_mode)
+                        fb_now = str(raw_st.get("feedback_log_diff") or raw_st.get("feedback_lines") or "")
+                        return gs_now, mode_now, fb_now
+                    if isinstance(raw_st, dict):
+                        mode_now = "DIALOGUE_OR_CUTSCENE" if raw_st.get("dlg_active") else last_ui_mode
+                        return dict(raw_st), mode_now, ""
+        return None
+
+    def _build_stuck_escalation(
+        stuck: dict[str, str],
+        step_idx: int,
+        *,
+        img_for_check: Any = None,
+        screen_known_val: bool | None = None,
+    ) -> HandoffReport:
+        nonlocal unknown_screen_escalations, last_shot_path, last_gs
+        inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
+
+        if has_resolveur_directive and not outcome_reported:
+            if (
+                stuck["trigger"] in ("MODULE_CHANGED", "DIALOGUE_DETECTED")
+                and directive_actions_succeeded > 0
+                and directive_action_errors == 0
+                and action_error_count == 0
+            ):
+                _report_directive_outcome(True, note=stuck["reason"])
+            elif step_idx > 1 or directive_action_errors > 0 or stuck["trigger"] in ("PARTY_WIPED", "CONSECUTIVE_ERRORS"):
+                _report_directive_outcome(False, note=stuck["reason"])
+
+        if stuck["trigger"] == "VISUAL_STAGNATION" and img_for_check is not None:
+            try:
+                matched_entry, _d = ui_knowledge_inst.match(img_for_check)
+                if matched_entry is not None:
+                    ui_knowledge_inst.record_failure(matched_entry["id"], reason=stuck["reason"])
+            except Exception:
+                pass
+
+        to_nest = "Resolveur"
+        question = ""
+        if stuck["trigger"] == "UNKNOWN_SCREEN":
+            sondeur_count = max(unknown_screen_escalations, _count_session_sondeur_turns(session_id))
+            unknown_screen_escalations = sondeur_count + 1
+            if sondeur_count < MAX_SONDEUR_ESCALATIONS_PER_TURN:
+                to_nest = "Sondeur"
+                question = stuck["reason"]
+        _emit_event(
+            {
+                "hop": next_seq,
+                "type": "stuck",
+                "step": step_idx,
+                "trigger": stuck["trigger"],
+                "to_nest": to_nest,
+                "ui_mode": last_ui_mode,
+                "screen_known": screen_known_val,
+                "action_error_count": action_error_count,
+                "llm_error_count": llm_error_count,
+            },
+        )
+        reloaded_after_wipe = False
+        if stuck["trigger"] == "PARTY_WIPED":
+            auto_saver.mark_save_loaded("party_wiped_reload")
+            if driver_adapter is not None and hasattr(driver_adapter, "execute"):
+                try:
+                    ad_res = driver_adapter.execute("macro", {"name": "load_first_save", "from_ingame": True, "from_game_over": True})
+                    reloaded_after_wipe = not (isinstance(ad_res, dict) and ad_res.get("ok") is False)
+                except Exception:
+                    pass
+            elif use_live_driver:
+                try:
+                    reload_res = driver_mod.run_ui_macro(
+                        "load_first_save",
+                        args={"from_ingame": True, "from_game_over": True},
+                        remote_url=remote_url,
+                    )
+                    last_gs = driver_mod.read_game_state()
+                    reloaded_after_wipe = bool(isinstance(reload_res, dict) and reload_res.get("ok"))
+                except Exception:
+                    pass
+
+        if use_live_driver:
+            last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
+        elif driver_adapter is not None and hasattr(driver_adapter, "pause_safe"):
+            try:
+                driver_adapter.pause_safe()
+            except Exception:
+                pass
+        wipe_note = " (dernière sauvegarde rechargée automatiquement)" if reloaded_after_wipe else ""
+        return HandoffReport(
+            session_id=session_id,
+            seq=next_seq,
+            from_nest="Joueur",
+            to_nest=to_nest,
+            incident_id=inc_id,
+            status="ESCALATE",
+            reason=stuck["reason"] + wipe_note,
+            question=question,
+            screenshot_path=last_shot_path,
+            game_state=last_gs,
+            data={
+                **({"parent_incident_id": parent_inc} if parent_inc else {}),
+                **({"reloaded_after_wipe": True} if reloaded_after_wipe else {}),
+                "ui_mode": last_ui_mode,
+                "screen_known": screen_known_val,
+                "action_error_count": action_error_count,
+                "llm_error_count": llm_error_count,
+            },
+            summary_md=(
+                f"Déclencheur `{stuck['trigger']}` (sévérité={stuck['severity']}, "
+                f"suggestion={stuck['suggested_nest']}) : {stuck['reason']}{wipe_note}"
+            ),
+        )
+
+    eff_max_steps = max(1, int(max_steps))
+    for step_idx in range(1, eff_max_steps + 1):
         if STOP_REQUEST_PATH.is_file():
             return _stopped_report(step_idx)
 
@@ -480,7 +993,11 @@ def run_player_turn(
         feedback_diff = ""
 
         if driver_adapter is not None and hasattr(driver_adapter, "observe"):
-            obs = driver_adapter.observe() or {}
+            if prefetched_obs is not None:
+                obs = prefetched_obs
+                prefetched_obs = None
+            else:
+                obs = driver_adapter.observe() or {}
             last_gs = dict(obs.get("game_state") or obs.get("gs") or {})
             combat_diff = str(obs.get("combat_log_diff") or obs.get("combat_lines") or "")
             feedback_diff = str(obs.get("feedback_log_diff") or obs.get("feedback_lines") or "")
@@ -516,6 +1033,23 @@ def run_player_turn(
         if expected_module is None and last_gs.get("module"):
             expected_module = str(last_gs["module"])
 
+        if has_resolveur_directive and directive_baseline is None:
+            init_pos = (
+                (float(last_gs["x"]), float(last_gs["y"]))
+                if last_gs.get("x") is not None and last_gs.get("y") is not None
+                else None
+            )
+            directive_baseline = {
+                "module": str(last_gs.get("module") or "").strip().lower(),
+                "pos": init_pos,
+                "dlg_active": _is_dialogue_active(last_gs, last_ui_mode),
+                "ui_mode": (last_ui_mode or "").strip().upper(),
+            }
+
+        # Confirmation differee d'interaction (butin / dialogue PNJ) et de progression directive
+        _confirm_pending_interaction(last_gs, last_ui_mode, feedback_diff)
+        _evaluate_directive_progression(last_gs, last_ui_mode, feedback_diff)
+
         # 1b. Sauvegarde automatique reguliere (changement de lieu hors chargement de save + periodique)
         def _do_auto_save() -> dict[str, Any]:
             if driver_adapter is not None and hasattr(driver_adapter, "execute"):
@@ -530,6 +1064,10 @@ def run_player_turn(
             last_ui_mode,
             save_callback=_do_auto_save,
         )
+        if auto_save_res and _classify_action_outcome(
+            "macro", {"name": "quicksave"}, auto_save_res.get("callback_result")
+        )["kind"] == "stopped":
+            return _stopped_report(step_idx)
         if auto_save_res and auto_save_res.get("ok"):
             action_labels.append(f"auto_save({auto_save_res.get('reason', '')})")
 
@@ -553,8 +1091,13 @@ def run_player_turn(
                         for m in (last_gs.get("party_members") or [])
                         if isinstance(m, dict) and m.get("name")
                     }
+                    unspoken_pois = [
+                        p
+                        for p in amap.pois
+                        if isinstance(p, dict) and not exploration_tracker.is_spoken(cur_mod, poi=p)
+                    ]
                     nearby_npc = npc_tracker.find_nearby_unspoken_npc(
-                        amap.pois,
+                        unspoken_pois,
                         cur_mod,
                         float(last_gs["x"]),
                         float(last_gs["y"]),
@@ -564,21 +1107,21 @@ def run_player_turn(
                     )
                     if nearby_npc:
                         npc_id = str(nearby_npc.get("tag") or nearby_npc.get("resref") or nearby_npc.get("name") or "")
-                        driver_mod.navigate_to(
+                        nav_npc = driver_mod.navigate_to(
                             x=nearby_npc["x"],
                             y=nearby_npc["y"],
                             stop_dist=2.2,
                             max_seconds=8.0,
                             remote_url=remote_url,
                         )
-                        # Dans KotOR 2 : `e` cible, `r` ouvre le dialogue / l'interaction.
-                        driver_mod.do_press("e", hold=0.08, remote_url=remote_url)
-                        time.sleep(0.15)
-                        driver_mod.do_press("r", hold=0.08, remote_url=remote_url)
-                        time.sleep(0.6)
-                        npc_tracker.mark_spoken(cur_mod, npc_id)
-                        action_labels.append(f"talk_npc({npc_id})")
-                        # Rafraichir l'etat/ecran pour que DialogueController (1d) prenne immediatement le relais
+                        if isinstance(nav_npc, dict) and nav_npc.get("stopped"):
+                            return _stopped_report(step_idx)
+                        if isinstance(nav_npc, dict) and nav_npc.get("ok") and nav_npc.get("stop_reason") == "ARRIVED":
+                            driver_mod.do_press("e", hold=0.08, remote_url=remote_url)
+                            time.sleep(0.15)
+                            driver_mod.do_press("r", hold=0.08, remote_url=remote_url)
+                            time.sleep(0.6)
+                        # Relire l'etat moteur AVANT de marquer le PNJ comme aborde (P1 #4) !
                         last_gs = driver_mod.read_game_state()
                         try:
                             img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
@@ -586,10 +1129,16 @@ def run_player_turn(
                         except Exception:
                             img = None
                         last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+                        if _is_dialogue_active(last_gs, last_ui_mode):
+                            npc_tracker.mark_spoken(cur_mod, npc_id, poi=nearby_npc)
+                            exploration_tracker.mark_spoken(cur_mod, poi=nearby_npc)
+                            action_labels.append(f"talk_npc({npc_id}:DIALOGUE_OPENED)")
+                        else:
+                            action_labels.append(f"talk_npc_attempt({npc_id}:NO_DIALOGUE)")
             except Exception:
                 pass
 
-        # 1d. Pilotage direct des dialogues (DialogueController 0-LLM sur repliques vocales), chargen et montees de niveau en live
+        # 1d. Pilotage direct des dialogues, chargen et montees de niveau en live
         if (
             use_live_driver
             and last_ui_mode == "CHARGEN"
@@ -635,7 +1184,7 @@ def run_player_turn(
             except Exception:
                 pass
 
-        if use_live_driver and last_ui_mode == "DIALOGUE_OR_CUTSCENE" and not directive and not dialogue_attempted:
+        if use_live_driver and _is_dialogue_active(last_gs, last_ui_mode) and not directive and not dialogue_attempted:
             try:
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
                 dlg_ctrl = dlg_mod.DialogueController(
@@ -673,26 +1222,23 @@ def run_player_turn(
                 except Exception:
                     img = None
                 last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
-                if dlg_res.get("status") in ("DIALOGUE_ENDED", "DONE") and last_ui_mode != "DIALOGUE_OR_CUTSCENE":
+                if dlg_res.get("status") in ("DIALOGUE_ENDED", "DONE") and not _is_dialogue_active(last_gs, last_ui_mode):
                     continue
                 dialogue_attempted = True
             except Exception:
                 dialogue_attempted = True
 
         fb_low = feedback_diff.lower()
-        # Memoriser automatiquement toute porte/coffre verrouille signale dans feedback_log (meme hors `navigate`)
+        # Memoriser par instance (`poi_key`) toute porte/coffre verrouille proche signale dans feedback_log
         if (
-            use_live_driver
-            and "verrouill" in fb_low
+            "verrouill" in fb_low
             and last_gs.get("module")
             and last_gs.get("x") is not None
             and last_gs.get("y") is not None
         ):
             try:
-                import math
-
                 cur_m = str(last_gs.get("module") or "").strip().lower()
-                amap_lk = _get_cached_area_map(cur_m)
+                amap_lk = _get_cached_area_map(cur_m) if use_live_driver else None
                 if amap_lk is not None:
                     px, py = float(last_gs["x"]), float(last_gs["y"])
                     nearest_lk = None
@@ -704,8 +1250,8 @@ def run_player_turn(
                         if d < nearest_d:
                             nearest_d = d
                             nearest_lk = p
-                    if nearest_lk and (nearest_lk.get("tag") or nearest_lk.get("name")):
-                        exploration_tracker.mark_locked(cur_m, str(nearest_lk.get("tag") or nearest_lk.get("name")))
+                    if nearest_lk:
+                        exploration_tracker.mark_locked(cur_m, poi=nearest_lk)
             except Exception:
                 pass
 
@@ -726,7 +1272,6 @@ def run_player_turn(
             pending_levelup = False
             try:
                 if last_ui_mode == "HUD_INGAME":
-                    # Ouvrir la fiche personnage (c) pour acceder au bouton Montee de niveau
                     driver_mod.do_press("c", hold=0.08, remote_url=remote_url)
                     time.sleep(0.6)
                 lu_res = LevelUpController(backend, max_steps=16, dry_run=False).run()
@@ -745,12 +1290,11 @@ def run_player_turn(
             except Exception:
                 pass
 
-        # 2. Vérifier StuckDetector avant d'appeler le modèle (avec fenêtre de grâce si directive Resolveur active)
+        # 2. Vérifier StuckDetector avant d'appeler le modèle
         if STOP_REQUEST_PATH.is_file():
             return _stopped_report(step_idx)
         grace_active = grace_steps_remaining > 0
-        # Memoire d'interface : l'ecran affiche a-t-il deja ete elucide par le Sondeur ? (hors vue 3D HUD_INGAME)
-        ui_brief = _ui_knowledge_brief(img) if last_ui_mode != "HUD_INGAME" else ""
+        ui_brief = _ui_knowledge_brief(img, ui_knowledge_inst) if last_ui_mode != "HUD_INGAME" else ""
         screen_known = bool(ui_brief) if (img is not None and last_ui_mode != "HUD_INGAME") else None
         stuck = detector.evaluate(
             gs=last_gs,
@@ -759,99 +1303,70 @@ def run_player_turn(
             feedback_lines=feedback_diff,
             combat_lines=combat_diff,
             ui_mode=last_ui_mode,
-            error_count=error_count,
+            error_count=action_error_count,
             expected_module=expected_module,
             grace_active=grace_active,
             screen_known=screen_known,
+            action_error_count=action_error_count,
+            llm_error_count=llm_error_count,
         )
         if stuck is not None:
-            inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
-            # Feedback negatif : ne pas blamer une directive neuve au pas 1 avant sa 1re action (sauf PARTY_WIPED).
-            if (directive and step_idx > 1) or stuck["trigger"] == "PARTY_WIPED":
-                _report_directive_outcome(False, note=stuck["reason"])
-            if stuck["trigger"] == "VISUAL_STAGNATION" and img is not None:
-                try:
-                    matched_entry, _d = _UI_KNOWLEDGE.match(img)
-                    if matched_entry is not None:
-                        _UI_KNOWLEDGE.record_failure(matched_entry["id"], reason=stuck["reason"])
-                except Exception:
-                    pass
-
-            # Ecran inconnu : le Sondeur l'elucide, au plus MAX_SONDEUR_ESCALATIONS_PER_TURN fois dans la session ; ensuite le Resolveur tranche.
-            to_nest = "Resolveur"
-            question = ""
-            if stuck["trigger"] == "UNKNOWN_SCREEN":
-                sondeur_count = max(unknown_screen_escalations, _count_session_sondeur_turns(session_id))
-                unknown_screen_escalations = sondeur_count + 1
-                if sondeur_count < MAX_SONDEUR_ESCALATIONS_PER_TURN:
-                    to_nest = "Sondeur"
-                    question = stuck["reason"]
-            log_player_event(
-                session_id,
-                {
-                    "hop": next_seq,
-                    "type": "stuck",
-                    "step": step_idx,
-                    "trigger": stuck["trigger"],
-                    "to_nest": to_nest,
-                    "ui_mode": last_ui_mode,
-                    "screen_known": screen_known,
-                },
+            return _build_stuck_escalation(
+                stuck,
+                step_idx,
+                img_for_check=img,
+                screen_known_val=screen_known,
             )
-            reloaded_after_wipe = False
-            if stuck["trigger"] == "PARTY_WIPED":
-                auto_saver.mark_save_loaded("party_wiped_reload")
-                if driver_adapter is not None and hasattr(driver_adapter, "execute"):
-                    try:
-                        ad_res = driver_adapter.execute("macro", {"name": "load_first_save", "from_ingame": True, "from_game_over": True})
-                        reloaded_after_wipe = not (isinstance(ad_res, dict) and ad_res.get("ok") is False)
-                    except Exception:
-                        pass
-                elif use_live_driver:
-                    try:
-                        reload_res = driver_mod.run_ui_macro(
-                            "load_first_save",
-                            args={"from_ingame": True, "from_game_over": True},
-                            remote_url=remote_url,
-                        )
-                        last_gs = driver_mod.read_game_state()
-                        reloaded_after_wipe = bool(isinstance(reload_res, dict) and reload_res.get("ok"))
-                    except Exception:
-                        pass
 
+        # 3. P1 #6 : Mise en pause sûre avant un appel long au modèle (uniquement si HUD_INGAME contrôlable et pause permise)
+        if _can_pause_hud_ingame(last_gs, last_ui_mode):
             if use_live_driver:
-                last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
-            elif driver_adapter is not None and hasattr(driver_adapter, "pause_safe"):
+                paused_ok = False
                 try:
-                    driver_adapter.pause_safe()
+                    if hasattr(driver_mod, "_set_pause") and last_gs.get("tick") is not None:
+                        last_gs = driver_mod._set_pause(last_gs, True, "scan", remote_url)
+                        paused_ok = bool(last_gs.get("paused"))
+                    else:
+                        driver_mod.do_press("space", hold=0.08, remote_url=remote_url)
+                        time.sleep(0.1)
+                        last_gs = driver_mod.read_game_state()
+                        paused_ok = bool(last_gs.get("paused"))
+                except Exception as exc:
+                    if (STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser"
+                            or getattr(getattr(exc, "response", None), "status_code", None) == 423):
+                        return _stopped_report(step_idx)
+                    paused_ok = False
+                _emit_event(
+                    {"hop": next_seq, "type": "pre_llm_pause", "step": step_idx, "paused_confirmed": paused_ok},
+                )
+                if not paused_ok:
+                    # Ne pas tuer la campagne sur un echec transitoire (ex. dialogue/cinematique au meme instant) :
+                    # relire l'etat et reobserver au pas suivant (escalade Resolveur si echec repete).
+                    try:
+                        recheck_gs = driver_mod.read_game_state()
+                        recheck_mode = driver_mod.detect_ui_mode(recheck_gs, None)
+                    except Exception:
+                        recheck_gs = last_gs
+                        recheck_mode = last_ui_mode
+                    if _can_pause_hud_ingame(recheck_gs, recheck_mode):
+                        action_error_count += 1
+                    continue
+            elif driver_adapter is not None and hasattr(driver_adapter, "pause_before_llm"):
+                try:
+                    p_res = driver_adapter.pause_before_llm()
+                    if isinstance(p_res, dict) and p_res:
+                        last_gs = dict(p_res.get("game_state") or p_res)
                 except Exception:
                     pass
-            wipe_note = " (dernière sauvegarde rechargée automatiquement)" if reloaded_after_wipe else ""
-            return HandoffReport(
-                session_id=session_id,
-                seq=next_seq,
-                from_nest="Joueur",
-                to_nest=to_nest,
-                incident_id=inc_id,
-                status="ESCALATE",
-                reason=stuck["reason"] + wipe_note,
-                question=question,
-                screenshot_path=last_shot_path,
-                game_state=last_gs,
-                data={
-                    **({"parent_incident_id": parent_inc} if parent_inc else {}),
-                    **({"reloaded_after_wipe": True} if reloaded_after_wipe else {}),
-                    "ui_mode": last_ui_mode,
-                    "screen_known": screen_known,
-                },
-                summary_md=(
-                    f"Déclencheur `{stuck['trigger']}` (sévérité={stuck['severity']}, "
-                    f"suggestion={stuck['suggested_nest']}) : {stuck['reason']}{wipe_note}"
-                ),
-            )
 
-        # 3. Interroger Mistral (bascule rapide TEXT en combat actif, sinon VISION 512px)
-        map_brief = _build_sector_map_brief(last_gs, exploration_tracker=exploration_tracker) if use_live_driver else ""
+        pre_llm_invariants = _decision_invariants(last_gs, last_ui_mode)
+
+        # 3b. Interroger Mistral (bascule rapide TEXT en combat actif, sinon VISION 768px)
+        map_brief = (
+            _build_sector_map_brief(last_gs, exploration_tracker=exploration_tracker)
+            if use_live_driver
+            else (exploration_tracker.format_prompt_brief(str(last_gs.get("module") or "")) if last_gs.get("module") else "")
+        )
         fast_text_mode = (
             step_idx > 1
             and step_idx % 3 != 0
@@ -882,14 +1397,24 @@ def run_player_turn(
                 user_prompt,
                 image=None if fast_text_mode else img,
             )
-            error_count = 0
+            # Une reponse JSON valide du modele remet UNIQUEMENT llm_error_count a 0, JAMAIS action_error_count !
+            llm_error_count = 0
         except Exception as exc:
-            log_player_event(
-                session_id,
-                {"hop": next_seq, "type": "backend_error", "step": step_idx, "ui_mode": last_ui_mode, "error": str(exc)},
+            llm_error_count += 1
+            _emit_event(
+                {
+                    "hop": next_seq,
+                    "type": "backend_error",
+                    "step": step_idx,
+                    "ui_mode": last_ui_mode,
+                    "error": str(exc),
+                    "llm_error_count": llm_error_count,
+                    "action_error_count": action_error_count,
+                },
             )
-            error_count += 1
-            if error_count >= 2:
+            if llm_error_count >= MAX_CONSECUTIVE_ERRORS:
+                if has_resolveur_directive:
+                    _report_directive_outcome(False, note=f"Erreurs backend consécutives : {exc}")
                 inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
                 if use_live_driver:
                     last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
@@ -903,8 +1428,12 @@ def run_player_turn(
                     reason=f"Erreurs backend consécutives : {exc}",
                     screenshot_path=last_shot_path,
                     game_state=last_gs,
-                    data={"parent_incident_id": parent_inc} if parent_inc else {},
-                    summary_md=f"Escalade suite à {error_count} erreurs consécutives d'appel Mistral : {exc}",
+                    data={
+                        **({"parent_incident_id": parent_inc} if parent_inc else {}),
+                        "llm_error_count": llm_error_count,
+                        "action_error_count": action_error_count,
+                    },
+                    summary_md=f"Escalade suite à {llm_error_count} erreurs consécutives d'appel Mistral : {exc}",
                 )
             continue
 
@@ -912,8 +1441,7 @@ def run_player_turn(
         if not isinstance(raw_actions, list):
             raw_actions = []
 
-        log_player_event(
-            session_id,
+        _emit_event(
             {
                 "hop": next_seq,
                 "type": "decision",
@@ -930,17 +1458,116 @@ def run_player_turn(
             },
         )
 
+        # 3c. P1 #6 : Revalidation de l'état moteur frais au retour de l'appel long au modèle
+        if STOP_REQUEST_PATH.is_file():
+            return _stopped_report(step_idx)
+
+        post_gs = last_gs
+        post_ui_mode = last_ui_mode
+        post_img = img
+        post_obs_from_adapter: dict[str, Any] | None = None
+
+        if driver_adapter is not None:
+            fresh_checked = False
+            for getter_name in ("get_state", "read_state"):
+                getter = getattr(driver_adapter, getter_name, None)
+                if callable(getter):
+                    raw_post = getter() or {}
+                    if isinstance(raw_post, dict) and ("game_state" in raw_post or "gs" in raw_post or "ui_mode" in raw_post):
+                        post_gs = dict(raw_post.get("game_state") or raw_post.get("gs") or post_gs)
+                        post_ui_mode = str(raw_post.get("ui_mode") or ("DIALOGUE_OR_CUTSCENE" if post_gs.get("dlg_active") else post_ui_mode))
+                    elif isinstance(raw_post, dict) and raw_post:
+                        post_gs = dict(raw_post)
+                        if post_gs.get("dlg_active") and post_ui_mode == "HUD_INGAME":
+                            post_ui_mode = "DIALOGUE_OR_CUTSCENE"
+                    fresh_checked = True
+                    break
+            if not fresh_checked and hasattr(driver_adapter, "observe"):
+                post_obs_from_adapter = driver_adapter.observe() or {}
+                post_gs = dict(post_obs_from_adapter.get("game_state") or post_obs_from_adapter.get("gs") or post_gs)
+                post_ui_mode = str(post_obs_from_adapter.get("ui_mode") or post_ui_mode)
+                if post_obs_from_adapter.get("image") is not None:
+                    post_img = post_obs_from_adapter.get("image")
+        elif use_live_driver:
+            try:
+                post_gs = driver_mod.read_game_state()
+                post_img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+                if post_img is None:
+                    raise RuntimeError("Capture indisponible après la décision")
+                post_ui_mode = driver_mod.detect_ui_mode(post_gs, post_img)
+            except Exception as exc:
+                if (STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser"
+                        or getattr(getattr(exc, "response", None), "status_code", None) == 423):
+                    return _stopped_report(step_idx)
+                _emit_event({"hop": next_seq, "type": "stale_decision_discarded", "step": step_idx,
+                             "changed": ["observation_failed"], "error": str(exc)})
+                continue
+
+        if STOP_REQUEST_PATH.is_file():
+            last_gs = post_gs
+            return _stopped_report(step_idx)
+
+        post_llm_invariants = _decision_invariants(post_gs, post_ui_mode)
+        changed_invariants = [
+            k
+            for k in pre_llm_invariants
+            if pre_llm_invariants.get(k) != post_llm_invariants.get(k)
+        ]
+        if changed_invariants:
+            _emit_event(
+                {
+                    "hop": next_seq,
+                    "type": "stale_decision_discarded",
+                    "step": step_idx,
+                    "changed": changed_invariants,
+                    "before": pre_llm_invariants,
+                    "after": post_llm_invariants,
+                    "discarded_actions": raw_actions,
+                },
+            )
+            last_gs = post_gs
+            last_ui_mode = post_ui_mode
+            img = post_img
+            post_fb = str((post_obs_from_adapter or {}).get("feedback_log_diff") or "")
+            _confirm_pending_interaction(last_gs, last_ui_mode, post_fb)
+            _evaluate_directive_progression(last_gs, last_ui_mode, post_fb)
+
+            if step_idx < eff_max_steps:
+                if post_obs_from_adapter is not None:
+                    prefetched_obs = post_obs_from_adapter
+                continue
+
+            # Dernier pas du tour : si un dialogue, changement de zone ou crise s'est ouvert, rendre la main au routeur
+            post_stuck = detector.evaluate(
+                gs=last_gs,
+                screen_diff_pct=None,
+                action_history=action_history,
+                feedback_lines=post_fb,
+                combat_lines=str((post_obs_from_adapter or {}).get("combat_log_diff") or ""),
+                ui_mode=last_ui_mode,
+                error_count=action_error_count,
+                expected_module=expected_module,
+                grace_active=False,
+                screen_known=None,
+                action_error_count=action_error_count,
+                llm_error_count=llm_error_count,
+            )
+            if post_stuck is not None:
+                return _build_stuck_escalation(post_stuck, step_idx, img_for_check=img)
+            break
+
         # 4. Traiter les actions retournées
+        step_had_action_error = False
+        step_had_action_success = False
+
         for act_item in raw_actions:
             if STOP_REQUEST_PATH.is_file():
-                # Arret F12 / Pause survenu pendant l'appel Mistral : aucune action n'est executee.
                 return _stopped_report(step_idx)
             if not isinstance(act_item, dict):
                 continue
             act_name = str(act_item.get("action") or "").strip().lower()
             act_args = act_item.get("args") if isinstance(act_item.get("args"), dict) else {}
-            log_player_event(
-                session_id,
+            _emit_event(
                 {"hop": next_seq, "type": "action", "step": step_idx, "ui_mode": last_ui_mode, "action": act_name, "args": act_args},
             )
 
@@ -951,6 +1578,8 @@ def run_player_turn(
                     or f"Action {act_name} demandée par Joueur."
                 )
                 suggested = str(act_args.get("suggested_nest") or "Resolveur")
+                if has_resolveur_directive and (directive_action_errors > 0 or step_idx > 1):
+                    _report_directive_outcome(False, note=reason)
                 inc_id, parent_inc = _new_incident_id(input_report, session_id, next_seq)
                 if use_live_driver:
                     last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
@@ -969,7 +1598,6 @@ def run_player_turn(
                     session_id=session_id,
                     seq=next_seq,
                     from_nest="Joueur",
-                    # Menu ou ecran inconnu : le Sondeur elucide ses commandes au clavier (plafonne par session).
                     to_nest=voluntary_to_nest,
                     incident_id=inc_id,
                     status="ESCALATE",
@@ -980,7 +1608,7 @@ def run_player_turn(
                     data={
                         **({"parent_incident_id": parent_inc} if parent_inc else {}),
                         "ui_mode": last_ui_mode,
-                        "screen_known": bool(_ui_knowledge_brief(img)) if img is not None else None,
+                        "screen_known": bool(_ui_knowledge_brief(img, ui_knowledge_inst)) if img is not None else None,
                     },
                     summary_md=(
                         f"Escalade volontaire (`{act_name}`, suggestion={suggested}) : {reason}\n"
@@ -989,7 +1617,8 @@ def run_player_turn(
                 )
 
             if act_name == "done":
-                _report_directive_outcome(True, note="objectif atteint")
+                if not step_had_action_error and action_error_count == 0 and directive_action_errors == 0:
+                    _report_directive_outcome(True, note="objectif atteint")
                 summary = str(act_args.get("summary") or decision.get("thought") or "Objectif atteint.")
                 return HandoffReport(
                     session_id=session_id,
@@ -1016,6 +1645,8 @@ def run_player_turn(
                 action_labels.append(f"dialogue({dlg_res.get('status', '')})")
                 if dlg_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)
+                if dlg_res.get("ok"):
+                    step_had_action_success = True
                 continue
 
             if act_name == "levelup":
@@ -1032,57 +1663,210 @@ def run_player_turn(
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
                 if lu_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)
+                if lu_res.get("ok"):
+                    step_had_action_success = True
                 continue
-
-            # Action de jeu normale
-            action_history.append({"action": act_name, "args": act_args})
-            action_labels.append(f"{act_name}({act_args.get('key') or act_args.get('target') or act_args.get('name') or ''})")
 
             # Si chargement d'une sauvegarde, supprimer le declenchement d'auto-save au changement de module
             if act_name == "macro" and str(act_args.get("name", "")).strip().lower() == "load_first_save":
                 auto_saver.mark_save_loaded("macro:load_first_save")
 
+            cur_mod_now = str(last_gs.get("module") or "").strip().lower()
+            excl_keys = exploration_tracker.get_excluded_poi_keys(cur_mod_now) if cur_mod_now else set()
+
+            if act_name == "navigate":
+                arrived_poi = None
+
             t_act = time.monotonic()
+            exec_res: Any = None
+            exec_exc: BaseException | None = None
             if driver_adapter is not None and hasattr(driver_adapter, "execute"):
                 try:
-                    driver_adapter.execute(act_name, act_args)
-                    error_count = 0
+                    exec_res = driver_adapter.execute(act_name, act_args)
                 except Exception as exc:
-                    error_count += 1
-                    log_player_event(
-                        session_id,
-                        {"hop": next_seq, "type": "action_error", "step": step_idx, "action": act_name, "error": str(exc)},
-                    )
+                    exec_exc = exc
             elif use_live_driver:
                 try:
-                    exec_res = _execute_live_action(driver_mod, act_name, act_args, remote_url)
-                    error_count = 0
-                    if isinstance(exec_res, dict):
-                        c_act = str(exec_res.get("combat_log_diff") or "").strip()
-                        f_act = str(exec_res.get("feedback_log_diff") or "").strip()
-                        if c_act:
-                            pending_combat_chunks.append(c_act)
-                        if f_act:
-                            pending_feedback_chunks.append(f_act)
-                    log_player_event(
-                        session_id,
-                        {"hop": next_seq, "type": "action_done", "step": step_idx, "action": act_name, "action_s": round(time.monotonic() - t_act, 2)},
+                    exec_res = _execute_live_action(
+                        driver_mod,
+                        act_name,
+                        act_args,
+                        remote_url,
+                        exclude_keys=excl_keys,
                     )
-                    if act_name == "navigate" and isinstance(exec_res, dict):
-                        g_info = exec_res.get("goal") or {}
-                        g_tag = str(g_info.get("tag") or "")
-                        cur_m = str(last_gs.get("module") or "")
-                        fb_nav = str(exec_res.get("feedback_log_diff") or "").lower()
-                        if g_tag and "verrouill" in fb_nav:
-                            exploration_tracker.mark_locked(cur_m, g_tag)
-                        elif g_tag and exec_res.get("stop_reason") == "ARRIVED" and g_info.get("kind") in ("container", "workbench"):
-                            exploration_tracker.mark_looted(cur_m, g_tag)
                 except Exception as exc:
-                    error_count += 1
-                    log_player_event(
-                        session_id,
-                        {"hop": next_seq, "type": "action_error", "step": step_idx, "action": act_name, "error": str(exc)},
+                    exec_exc = exc
+            else:
+                exec_res = {"ok": True, "dry_run": True}
+
+            if isinstance(exec_res, dict):
+                c_act = str(exec_res.get("combat_log_diff") or "").strip()
+                f_act = str(exec_res.get("feedback_log_diff") or "").strip()
+                if c_act:
+                    pending_combat_chunks.append(c_act)
+                if f_act:
+                    pending_feedback_chunks.append(f_act)
+
+            outcome = _classify_action_outcome(act_name, act_args, exec_res, exc=exec_exc)
+            target_desc = outcome["target"]
+            elapsed_act_s = round(time.monotonic() - t_act, 2)
+
+            if outcome["kind"] == "stopped":
+                return _stopped_report(step_idx, outcome["reason"])
+
+            if outcome["kind"] == "interrupted":
+                nav_notes = _format_navigate_notes(exec_res) if (act_name == "navigate" and isinstance(exec_res, dict)) else ""
+                label_int = (
+                    f"{act_name}(target={target_desc} | status=INTERRUPTED | stop_reason={outcome['stop_reason']}{nav_notes})"
+                )
+                action_history.append(
+                    {
+                        "action": act_name,
+                        "args": act_args,
+                        "target": target_desc,
+                        "status": "INTERRUPTED",
+                        "stop_reason": outcome["stop_reason"],
+                        "reason": outcome["reason"],
+                    }
+                )
+                action_labels.append(label_int)
+                _emit_event(
+                    {
+                        "hop": next_seq,
+                        "type": "action_interrupted",
+                        "step": step_idx,
+                        "action": act_name,
+                        "target": target_desc,
+                        "stop_reason": outcome["stop_reason"],
+                        "reason": outcome["reason"],
+                        "action_s": elapsed_act_s,
+                    },
+                )
+                # Couper immediatement les actions suivantes du lot (aucun press('r') apres interruption COMBAT/DIALOGUE)
+                break
+
+            if outcome["kind"] == "error":
+                step_had_action_error = True
+                nav_notes = _format_navigate_notes(exec_res) if (act_name == "navigate" and isinstance(exec_res, dict)) else ""
+                label_err = (
+                    f"{act_name}(target={target_desc} | status=FAILED | stop_reason={outcome['stop_reason']} | reason={outcome['reason']}{nav_notes})"
+                )
+                action_history.append(
+                    {
+                        "action": act_name,
+                        "args": act_args,
+                        "target": target_desc,
+                        "status": "FAILED",
+                        "stop_reason": outcome["stop_reason"],
+                        "reason": outcome["reason"],
+                    }
+                )
+                action_labels.append(label_err)
+                _emit_event(
+                    {
+                        "hop": next_seq,
+                        "type": "action_error",
+                        "step": step_idx,
+                        "action": act_name,
+                        "target": target_desc,
+                        "stop_reason": outcome["stop_reason"],
+                        "error": outcome["reason"],
+                        "action_s": elapsed_act_s,
+                    },
+                )
+                # Couper immediatement toutes les actions dependantes suivantes du lot (aucun press('r') ni wait) !
+                break
+
+            # Action reussie (kind == "ok")
+            step_had_action_success = True
+            nav_notes = _format_navigate_notes(exec_res) if (act_name == "navigate" and isinstance(exec_res, dict)) else ""
+            base_lbl = f"{act_name}({target_desc}{nav_notes})"
+            action_history.append({"action": act_name, "args": act_args, "target": target_desc, "status": "OK"})
+            action_labels.append(base_lbl)
+            _emit_event(
+                {
+                    "hop": next_seq,
+                    "type": "action_done",
+                    "step": step_idx,
+                    "action": act_name,
+                    "target": target_desc,
+                    "stop_reason": outcome["stop_reason"],
+                    "action_s": elapsed_act_s,
+                },
+            )
+
+            # P1 #4 : gestion arrivee vs interaction tentee vs resultat confirme
+            if act_name == "navigate":
+                g_info: dict[str, Any] = {}
+                if isinstance(exec_res, dict) and isinstance(exec_res.get("goal"), dict):
+                    g_info = dict(exec_res["goal"])
+                elif target_desc:
+                    # Extraire kind:tag si possible en mode adaptateur minimal
+                    if ":" in target_desc:
+                        k_guess, t_guess = target_desc.split(":", 1)
+                        g_info = {"kind": k_guess.strip().lower(), "tag": t_guess.strip()}
+                if isinstance(exec_res, dict) and exec_res.get("poi_key") and not g_info.get("poi_key"):
+                    g_info["poi_key"] = exec_res["poi_key"]
+
+                fb_nav = str(exec_res.get("feedback_log_diff") or "").lower() if isinstance(exec_res, dict) else ""
+                if "verrouill" in fb_nav and cur_mod_now and (g_info.get("poi_key") or g_info.get("tag")):
+                    exploration_tracker.mark_locked(cur_mod_now, poi=g_info)
+                elif g_info.get("kind") or g_info.get("poi_key") or g_info.get("tag"):
+                    # Simple arrivee : ne JAMAIS appeler mark_looted ni mark_spoken ici !
+                    arrived_poi = g_info
+            elif arrived_poi is not None and (
+                (act_name == "press" and str(act_args.get("key") or "").strip().lower() in ("r", "enter"))
+                or act_name == "click"
+            ):
+                # Interaction explicite tentee sur le POI atteint : a confirmer sur l'etat relu !
+                pending_interaction_poi = dict(arrived_poi)
+                pending_interaction_module = cur_mod_now
+                pending_interaction_gui_panels = int(last_gs.get("gui_panels") or 0)
+                fb_act = str(exec_res.get("feedback_log_diff") or "") if isinstance(exec_res, dict) else ""
+                peeked = _peek_fresh_post_action_state()
+                if peeked is not None:
+                    gs_after_int, mode_after_int, fb_after_int = peeked
+                    _confirm_pending_interaction(
+                        gs_after_int,
+                        mode_after_int,
+                        "\n".join(x for x in (fb_act, fb_after_int) if x),
                     )
+                    last_gs = gs_after_int
+                    last_ui_mode = mode_after_int
+
+        # Mise a jour stricte de action_error_count a la fin du pas (P1 #3)
+        if step_had_action_error:
+            action_error_count += 1
+            if has_resolveur_directive:
+                directive_action_errors += 1
+        elif step_had_action_success:
+            action_error_count = 0
+            if has_resolveur_directive:
+                directive_actions_succeeded += 1
+
+        # Escalade immediate CONSECUTIVE_ERRORS des que 2 pas consecutifs echouent (meme si max_steps == 2)
+        if action_error_count >= MAX_CONSECUTIVE_ERRORS:
+            err_stuck = detector.evaluate(
+                gs=last_gs,
+                screen_diff_pct=None,
+                action_history=action_history,
+                feedback_lines="",
+                combat_lines="",
+                ui_mode=last_ui_mode,
+                error_count=action_error_count,
+                expected_module=expected_module,
+                grace_active=grace_steps_remaining > 0,
+                screen_known=screen_known,
+                action_error_count=action_error_count,
+                llm_error_count=llm_error_count,
+            )
+            if err_stuck is not None:
+                return _build_stuck_escalation(
+                    err_stuck,
+                    step_idx,
+                    img_for_check=img,
+                    screen_known_val=screen_known,
+                )
 
         # Fin du pas : decrementer la fenetre de grace et le TTL de directive Resolveur
         if grace_steps_remaining > 0:
@@ -1090,12 +1874,22 @@ def run_player_turn(
         if directive_ttl_remaining > 0:
             directive_ttl_remaining -= 1
             if directive_ttl_remaining == 0:
-                _report_directive_outcome(True, note="directive appliquee sans re-escalade")
+                # P1 #3 : l'expiration du TTL ne prouve JAMAIS la reussite d'une tactique !
                 directive = ""
+                if directive_progression_note and action_error_count == 0 and directive_action_errors == 0:
+                    _report_directive_outcome(True, note=directive_progression_note)
+                elif action_error_count > 0 or directive_action_errors > 0 or detector._visual_stagnation_streak >= 2:
+                    _report_directive_outcome(False, note="echec d'action ou stagnation a l'expiration du TTL")
 
-    # En mode campagne continue sans anomalie : passage de tranche direct Joueur -> Joueur (sous-processus neuf, 0 reveil Resolveur inutile)
-    if continuous and error_count == 0:
-        _report_directive_outcome(True, note="tranche continue terminee sans anomalie")
+    # Verification finale post-boucle si une progression ou un echec sous directive est acquis
+    if has_resolveur_directive and not outcome_reported:
+        if directive_progression_note and action_error_count == 0 and directive_action_errors == 0:
+            _report_directive_outcome(True, note=directive_progression_note)
+        elif action_error_count > 0 or directive_action_errors > 0:
+            _report_directive_outcome(False, note="echec d'action sous directive")
+
+    # En mode campagne continue sans anomalie : passage de tranche direct Joueur -> Joueur
+    if continuous and action_error_count == 0 and llm_error_count == 0:
         return HandoffReport(
             session_id=session_id,
             seq=next_seq,

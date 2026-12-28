@@ -158,7 +158,10 @@ class UIKnowledge:
                 entry["notes"] = (entry["notes"] + [note])[-8:]
             if recipe:
                 entry["recipe"] = recipe
-            entry["probes"] = int(entry.get("probes", 0)) + max(0, int(probe_count))
+            # A direct key/effect report is evidence of a first probe. A transition
+            # alone only creates an empty screen, never a trusted entry.
+            count = int(entry.get("probes", 0)) + max(0, int(probe_count))
+            entry["probes"] = max(1, count) if key and clean_effect else count
             if key and clean_effect:
                 entry["failures"] = 0
                 entry["stale"] = False
@@ -186,7 +189,17 @@ class UIKnowledge:
 
     @staticmethod
     def is_trusted(entry: dict[str, Any] | None) -> bool:
-        return bool(entry and (entry.get("keys") or entry.get("recipe")) and not entry.get("stale"))
+        """Fiable si non stale et : recipe explicite, ou touches reellement issues de sondes (probes > 0).
+
+        Un ecran cree par une bascule (`screen_changed`) sans aucune sonde faite dessus garde
+        `probes == 0` : des `keys` parasites ne doivent pas le faire juger fiable/exploitable.
+        """
+        if not entry or entry.get("stale"):
+            return False
+        if str(entry.get("recipe") or "").strip():
+            return True
+        probes = int(entry.get("probes", 0) or 0)
+        return bool(entry.get("keys")) and probes > 0
 
     def get(self, screen_id: str) -> dict[str, Any] | None:
         for candidate in self._load():
@@ -196,8 +209,15 @@ class UIKnowledge:
 
     @staticmethod
     def format_for_prompt(entry: dict[str, Any] | None) -> str:
-        """Synthese de ce qui est connu sur un ecran, en lignes courtes pour un prompt (vide si invalide/stale)."""
+        """Synthese de ce qui est connu sur un ecran, en lignes courtes pour un prompt (vide si invalide/stale).
+
+        Sans `recipe` explicite, un ecran jamais sonde (`probes <= 0`) n'est pas exploitable : ses
+        `keys` heritees par erreur d'un autre ecran ne sont pas renvoyees au modele.
+        """
         if not entry or entry.get("stale"):
+            return ""
+        has_recipe = bool(str(entry.get("recipe") or "").strip())
+        if not has_recipe and int(entry.get("probes", 0) or 0) <= 0:
             return ""
         lines: list[str] = []
         for rec in entry.get("keys", [])[:8]:
