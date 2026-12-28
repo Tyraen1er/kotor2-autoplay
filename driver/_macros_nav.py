@@ -797,8 +797,8 @@ def run_ui_macro(
             _sleep(float(a.get("wait_s", 0.35)))
             return {"ok": True, "macro": m, "click": click_res}
 
-        if m == "recommended_feat":
-            # Filet de securite sur l'ecran Dons : "RECOMMANDE" (520, 678) puis "OK" (330, 678)
+        if m in ("recommended_feat", "recommended_skills"):
+            # Filet de securite sur les ecrans Dons / Competences : "RECOMMANDE" (520, 678) puis "OK" (330, 678)
             c1 = menu_click(520, 678)
             _sleep(0.5)
             c2 = menu_click(330, 678)

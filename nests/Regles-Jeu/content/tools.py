@@ -480,6 +480,13 @@ _CHARGEN_ARCHETYPES: dict[str, dict[str, Any]] = {
             "Premiers secours",
             "Demolition",
         ],
+        "skills_level1_targets": {
+            "Informatique": 4,
+            "Persuasion": 4,
+            "Vigilance": 4,
+            "Securite": 4,
+            "Reparation": 2,
+        },
         "starting_feat": "Duel",
         "rationale": (
             "Profil optimal pour playthrough autonome : Sentinelle obtient l'immunite "
@@ -493,6 +500,7 @@ _CHARGEN_ARCHETYPES: dict[str, dict[str, Any]] = {
         "gender": "Masculin",
         "attributes": {"STR": 16, "DEX": 12, "CON": 14, "INT": 12, "WIS": 12, "CHA": 10},
         "skills_priority": ["Persuasion", "Vigilance", "Premiers secours", "Reparation"],
+        "skills_level1_targets": {"Persuasion": 4, "Vigilance": 4, "Premiers secours": 4},
         "starting_feat": "Combat a deux armes",
         "rationale": "Profil oriente survie et degats physiques directs en melee.",
     },
@@ -502,6 +510,13 @@ _CHARGEN_ARCHETYPES: dict[str, dict[str, Any]] = {
         "gender": "Feminin",
         "attributes": {"STR": 8, "DEX": 14, "CON": 14, "INT": 14, "WIS": 15, "CHA": 12},
         "skills_priority": ["Persuasion", "Informatique", "Reparation", "Vigilance", "Premiers secours"],
+        "skills_level1_targets": {
+            "Persuasion": 4,
+            "Informatique": 4,
+            "Vigilance": 4,
+            "Premiers secours": 4,
+            "Reparation": 2,
+        },
         "starting_feat": "Robustesse",
         "rationale": "Profil oriente pouvoirs de Force et controle de foule.",
     },
@@ -549,6 +564,7 @@ def plan_character_creation_build(
         "point_buy_total": point_buy_total,
         "point_buy_expected": 30,
         "skills_priority": list(preset["skills_priority"]),
+        "skills_level1_targets": dict(preset.get("skills_level1_targets") or {}),
         "starting_feat": starting_feat,
         "skip_prologue": False,
         "rationale": preset["rationale"],

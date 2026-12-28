@@ -355,6 +355,41 @@ class ExplorationTracker:
     # Alias historique
     is_known_locked = is_locked
 
+    def unmark_locked(
+        self,
+        module: str,
+        poi_tag: str | dict[str, Any] = "",
+        *,
+        poi_key: str | None = None,
+        kind: str = "",
+        x: float | None = None,
+        y: float | None = None,
+        poi: dict[str, Any] | None = None,
+    ) -> bool:
+        """Retire une porte/coffre de la liste des verrous apres deverrouillage confirme."""
+        mk, rk = _resolve_module_and_key(
+            module,
+            poi_tag,
+            poi_key=poi_key,
+            kind=kind,
+            x=x,
+            y=y,
+            poi=poi,
+            default_kind="",
+        )
+        if not mk or not rk:
+            return False
+        bucket = self._locked_pois.get(mk)
+        if not bucket:
+            return False
+        to_remove = [existing for existing in bucket if _keys_match(existing, rk)]
+        if not to_remove:
+            return False
+        for existing in to_remove:
+            bucket.discard(existing)
+        self._save()
+        return True
+
     # --- Contenants fouilles / etablis utilises ---
 
     def mark_looted(

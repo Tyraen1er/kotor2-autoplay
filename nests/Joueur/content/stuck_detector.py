@@ -5,9 +5,51 @@ from __future__ import annotations
 import math
 import re
 import sys
+import unicodedata
 from typing import Any
 
 sys.dont_write_bytecode = True
+
+
+def _strip_accents_lower(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+
+
+def classify_lock_feedback(text: str) -> str:
+    """Classe un texte de feedback_log : 'unlocked', 'locked', ou '' (neutre).
+
+    Distingue explicitement 'Porte deverrouillee' / 'non verrouillee' d'un verrou actif
+    et reconnait 'echec du deverrouillage' comme toujours verrouille.
+    """
+    low = _strip_accents_lower(text)
+    if not low:
+        return ""
+    if any(
+        kw in low
+        for kw in (
+            "echec du deverrouillage",
+            "impossible de deverrouiller",
+            "n'a pas reussi a deverrouiller",
+            "failed to unlock",
+            "fail to unlock",
+            "unable to unlock",
+        )
+    ):
+        return "locked"
+    if any(
+        kw in low
+        for kw in (
+            "deverrouill",
+            "non verrouill",
+            "unlocked",
+            "not locked",
+        )
+    ):
+        return "unlocked"
+    if any(kw in low for kw in ("verrouill", "locked")):
+        return "locked"
+    return ""
 
 MAX_CONSECUTIVE_ERRORS = 2
 _MODAL_KEYWORDS = ("verrouill", "niveau", "level", "terminal", "code")
@@ -298,7 +340,7 @@ class StuckDetector:
                 "Interaction terminal/code détectée dans feedback_log.txt.",
                 "Enigmes",
             )
-        if any(kw in fb_joined for kw in ("verrouill",)):
+        if classify_lock_feedback(fb_joined) == "locked":
             return self._result(
                 "MODAL_OR_LEVELUP_OR_LOCKED",
                 "medium",

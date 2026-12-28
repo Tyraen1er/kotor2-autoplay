@@ -69,7 +69,7 @@ def execute_nest_turn(
             status="REQUEST",
             reason=goal or question,
             question=question,
-            directive=goal,
+            directive="",
             summary_md=question or goal,
         )
 

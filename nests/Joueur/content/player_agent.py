@@ -32,7 +32,7 @@ from core.ui_knowledge import UIKnowledge  # noqa: E402
 from exploration_tracker import ExplorationTracker  # noqa: E402
 from levelup_controller import LevelUpController  # noqa: E402
 from npc_tracker import NpcInteractionTracker  # noqa: E402
-from stuck_detector import MAX_CONSECUTIVE_ERRORS, StuckDetector  # noqa: E402
+from stuck_detector import MAX_CONSECUTIVE_ERRORS, StuckDetector, classify_lock_feedback  # noqa: E402
 
 PROMPT_PATH = NEST_DIR / "documentation" / "prompt_mistral.md"
 MANUAL_PATH = NEST_DIR / "documentation" / "manuel_jeu_llm.md"
@@ -666,6 +666,7 @@ def run_player_turn(
         else ""
     )
     has_resolveur_directive = bool(directive and incoming_inc_id and incoming_from == "Resolveur")
+    has_specialist_directive = bool(directive and incoming_from in ("Resolveur", "Sondeur"))
     tactics_mem = tactics_memory or getattr(driver_adapter, "tactics_memory", None) or TacticsMemory()
     outcome_reported = False
 
@@ -776,9 +777,14 @@ def run_player_turn(
         mod = pending_interaction_module or str(cur_gs.get("module") or "").strip().lower()
         p_kind = str(poi.get("kind") or "").strip().lower()
         fb_low_local = (fb_text or "").lower()
+        lock_state = classify_lock_feedback(fb_text)
 
-        if "verrouill" in fb_low_local and mod:
+        if lock_state == "locked" and mod:
             exploration_tracker.mark_locked(mod, poi=poi)
+            pending_interaction_poi = None
+            return
+        if lock_state == "unlocked" and mod:
+            exploration_tracker.unmark_locked(mod, poi=poi)
             pending_interaction_poi = None
             return
 
@@ -791,15 +797,14 @@ def run_player_turn(
             pending_interaction_poi = None
             return
 
-        if p_kind in ("container", "workbench"):
-            cur_panels = int(cur_gs.get("gui_panels") or 0)
-            modal_opened = (
-                (cur_ui_mode or "").strip().upper() == "MODAL_GUI"
-                or _is_dialogue_active(cur_gs, cur_ui_mode)
-                or cur_panels > pending_interaction_gui_panels
-            )
+        if p_kind == "workbench":
+            # Service reutilisable (etabli / laboratoire) : ne jamais l'exclure comme "vide"
+            pending_interaction_poi = None
+            return
+
+        if p_kind == "container":
             loot_msg = any(kw in fb_low_local for kw in _LOOT_CONFIRM_KEYWORDS)
-            if (modal_opened or loot_msg) and mod:
+            if loot_msg and mod:
                 exploration_tracker.mark_looted(mod, poi=poi)
             pending_interaction_poi = None
 
@@ -931,7 +936,6 @@ def run_player_turn(
         )
         reloaded_after_wipe = False
         if stuck["trigger"] == "PARTY_WIPED":
-            auto_saver.mark_save_loaded("party_wiped_reload")
             if driver_adapter is not None and hasattr(driver_adapter, "execute"):
                 try:
                     ad_res = driver_adapter.execute("macro", {"name": "load_first_save", "from_ingame": True, "from_game_over": True})
@@ -949,6 +953,8 @@ def run_player_turn(
                     reloaded_after_wipe = bool(isinstance(reload_res, dict) and reload_res.get("ok"))
                 except Exception:
                     pass
+            if reloaded_after_wipe:
+                auto_saver.mark_save_loaded("party_wiped_reload")
 
         if use_live_driver:
             last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
@@ -1109,10 +1115,10 @@ def run_player_turn(
         if auto_save_res and auto_save_res.get("ok"):
             action_labels.append(f"auto_save({auto_save_res.get('reason', '')})")
 
-        # 1c. Detection PNJ non hostile proche non encore interroge (en mode exploration hors combat et sans directive)
+        # 1c. Detection PNJ non hostile proche non encore interroge (en mode exploration hors combat et sans directive specialiste)
         if (
             use_live_driver
-            and not directive
+            and not has_specialist_directive
             and not STOP_REQUEST_PATH.is_file()
             and last_ui_mode == "HUD_INGAME"
             and not last_gs.get("combat")
@@ -1180,7 +1186,7 @@ def run_player_turn(
         if (
             use_live_driver
             and last_ui_mode == "CHARGEN"
-            and not directive
+            and not has_specialist_directive
             and not chargen_attempted
             and expected_module is None
         ):
@@ -1222,7 +1228,7 @@ def run_player_turn(
             except Exception:
                 pass
 
-        if use_live_driver and _is_dialogue_active(last_gs, last_ui_mode) and not directive and not dialogue_attempted:
+        if use_live_driver and _is_dialogue_active(last_gs, last_ui_mode) and not has_specialist_directive and not dialogue_attempted:
             try:
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
                 dlg_ctrl = dlg_mod.DialogueController(
@@ -1267,9 +1273,10 @@ def run_player_turn(
                 dialogue_attempted = True
 
         fb_low = feedback_diff.lower()
-        # Memoriser par instance (`poi_key`) toute porte/coffre verrouille proche signale dans feedback_log
+        fb_lock_state = classify_lock_feedback(feedback_diff)
+        # Memoriser ou retirer par instance (`poi_key`) toute porte/coffre verrouille/deverrouille proche signale dans feedback_log
         if (
-            "verrouill" in fb_low
+            fb_lock_state in ("locked", "unlocked")
             and last_gs.get("module")
             and last_gs.get("x") is not None
             and last_gs.get("y") is not None
@@ -1279,17 +1286,21 @@ def run_player_turn(
                 amap_lk = _get_cached_area_map(cur_m) if use_live_driver else None
                 if amap_lk is not None:
                     px, py = float(last_gs["x"]), float(last_gs["y"])
-                    nearest_lk = None
-                    nearest_d = 4.5
+                    nearby_lk: list[tuple[float, dict[str, Any]]] = []
                     for p in amap_lk.pois:
                         if not isinstance(p, dict) or p.get("kind") not in ("door", "container"):
                             continue
                         d = math.hypot(float(p.get("x", 0.0)) - px, float(p.get("y", 0.0)) - py)
-                        if d < nearest_d:
-                            nearest_d = d
-                            nearest_lk = p
-                    if nearest_lk:
-                        exploration_tracker.mark_locked(cur_m, poi=nearest_lk)
+                        if d < 4.5:
+                            nearby_lk.append((d, p))
+                    nearby_lk.sort(key=lambda item: item[0])
+                    # Ne pas deviner si deux objets sont quasi-equidistants (ambiguite)
+                    if nearby_lk and (len(nearby_lk) == 1 or (nearby_lk[1][0] - nearby_lk[0][0]) >= 0.8):
+                        nearest_lk = nearby_lk[0][1]
+                        if fb_lock_state == "locked":
+                            exploration_tracker.mark_locked(cur_m, poi=nearest_lk)
+                        else:
+                            exploration_tracker.unmark_locked(cur_m, poi=nearest_lk)
             except Exception:
                 pass
 
@@ -1299,7 +1310,7 @@ def run_player_turn(
         if (
             use_live_driver
             and not last_gs.get("combat")
-            and not directive
+            and not has_specialist_directive
             and not levelup_attempted
             and (
                 (last_ui_mode == "MODAL_GUI" and any(k in fb_low for k in ("niveau", "level")))
@@ -1538,8 +1549,26 @@ def run_player_turn(
                         or getattr(getattr(exc, "response", None), "status_code", None) == 423):
                     return _stopped_report(step_idx)
                 obs_failed_steps += 1
+                err_str = str(exc)
+                http_code = getattr(getattr(exc, "response", None), "status_code", None)
+                is_missing_win = (
+                    http_code == 404 or "404" in err_str or "introuvable" in err_str.lower()
+                ) and not post_gs.get("fresh")
                 _emit_event({"hop": next_seq, "type": "stale_decision_discarded", "step": step_idx,
-                             "changed": ["observation_failed"], "error": str(exc)})
+                             "changed": ["observation_failed"], "error": err_str})
+                if is_missing_win:
+                    missing_window_streak += 1
+                    if missing_window_streak >= 2:
+                        return HandoffReport(
+                            session_id=session_id,
+                            seq=next_seq,
+                            from_nest="Joueur",
+                            to_nest="Organisateur",
+                            status="GAME_NOT_RUNNING",
+                            reason="Fenêtre KotOR 2 introuvable (jeu fermé ou crashé).",
+                            summary_md=f"Arrêt propre : fenêtre KotOR 2 introuvable à {missing_window_streak} observations consécutives ({err_str}).",
+                            game_state=post_gs,
+                        )
                 continue
 
         if STOP_REQUEST_PATH.is_file():
@@ -1706,9 +1735,7 @@ def run_player_turn(
                     step_had_action_success = True
                 continue
 
-            # Si chargement d'une sauvegarde, supprimer le declenchement d'auto-save au changement de module
-            if act_name == "macro" and str(act_args.get("name", "")).strip().lower() == "load_first_save":
-                auto_saver.mark_save_loaded("macro:load_first_save")
+            is_load_first_save = act_name == "macro" and str(act_args.get("name", "")).strip().lower() == "load_first_save"
 
             cur_mod_now = str(last_gs.get("module") or "").strip().lower()
             excl_keys = exploration_tracker.get_excluded_poi_keys(cur_mod_now) if cur_mod_now else set()
@@ -1749,6 +1776,13 @@ def run_player_turn(
             outcome = _classify_action_outcome(act_name, act_args, exec_res, exc=exec_exc)
             target_desc = outcome["target"]
             elapsed_act_s = round(time.monotonic() - t_act, 2)
+
+            if is_load_first_save and outcome["kind"] == "ok":
+                auto_saver.mark_save_loaded("macro:load_first_save")
+                if isinstance(exec_res, dict) and isinstance(exec_res.get("game_state"), dict):
+                    loaded_mod = str(exec_res["game_state"].get("module") or "").strip().lower()
+                    if loaded_mod:
+                        auto_saver.last_module = loaded_mod
 
             if outcome["kind"] == "stopped":
                 return _stopped_report(step_idx, outcome["reason"])
@@ -1847,9 +1881,13 @@ def run_player_turn(
                 if isinstance(exec_res, dict) and exec_res.get("poi_key") and not g_info.get("poi_key"):
                     g_info["poi_key"] = exec_res["poi_key"]
 
-                fb_nav = str(exec_res.get("feedback_log_diff") or "").lower() if isinstance(exec_res, dict) else ""
-                if "verrouill" in fb_nav and cur_mod_now and (g_info.get("poi_key") or g_info.get("tag")):
+                fb_nav_raw = str(exec_res.get("feedback_log_diff") or "") if isinstance(exec_res, dict) else ""
+                nav_lock_state = classify_lock_feedback(fb_nav_raw)
+                if nav_lock_state == "locked" and cur_mod_now and (g_info.get("poi_key") or g_info.get("tag")):
                     exploration_tracker.mark_locked(cur_mod_now, poi=g_info)
+                elif nav_lock_state == "unlocked" and cur_mod_now and (g_info.get("poi_key") or g_info.get("tag")):
+                    exploration_tracker.unmark_locked(cur_mod_now, poi=g_info)
+                    arrived_poi = g_info
                 elif g_info.get("kind") or g_info.get("poi_key") or g_info.get("tag"):
                     # Simple arrivee : ne JAMAIS appeler mark_looted ni mark_spoken ici !
                     arrived_poi = g_info
@@ -1915,6 +1953,7 @@ def run_player_turn(
             if directive_ttl_remaining == 0:
                 # P1 #3 : l'expiration du TTL ne prouve JAMAIS la reussite d'une tactique !
                 directive = ""
+                has_specialist_directive = False
                 if directive_progression_note and action_error_count == 0 and directive_action_errors == 0:
                     _report_directive_outcome(True, note=directive_progression_note)
                 elif action_error_count > 0 or directive_action_errors > 0 or detector._visual_stagnation_streak >= 2:

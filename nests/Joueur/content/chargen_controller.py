@@ -96,6 +96,7 @@ Retourne UNIQUEMENT un objet JSON strict :
     {"action": "scan_feats", "args": {"count": 12, "direction": "down"}},
     {"action": "macro", "args": {"name": "select_feat"}},
     {"action": "macro", "args": {"name": "recommended_feat"}},
+    {"action": "macro", "args": {"name": "recommended_skills"}},
     {"action": "type_text", "args": {"text": "Exile", "clear_first": true}},
     {"action": "probe", "args": {"key": "enter", "goal": "comprendre cet ecran"}},
     {"action": "wait", "args": {"seconds": 1.0}},
@@ -105,12 +106,17 @@ Retourne UNIQUEMENT un objet JSON strict :
 Regles :
 1. Propose 1 a 3 actions precises par tour.
 2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur `MAIN_MENU` (qui ignore Entree), sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
-3. Si une fenetre d'aide, infobulle ou avertissement bloque l'ecran, ferme-la TOUJOURS avec {"action": "press", "args": {"key": "enter"}} (jamais a la souris).
+3. POPUP D'AVERTISSEMENT VS PANNEAU DE DESCRIPTION :
+   - L'encadre de texte a DROITE sur les ecrans `attributes`, `skills` et `feats` est un panneau de description PERMANENT (il decrit la ligne selectionnee) : ce N'EST PAS une infobulle bloquante. NE PRESSE JAMAIS `enter` pour essayer de le fermer !
+   - Seule une vraie boite modale CENTREE avec un bouton `[ OK ]` qui masque le milieu de l'ecran est un avertissement bloquant : ferme-la avec {"action": "press", "args": {"key": "enter"}} SEUL (sans enchainer de fleches dans le meme tour).
 4. MODE DE CREATION (`creation_mode` dans le build cible) :
+   - Sur `class_select` (carrousel des 6 silhouettes) : NE COMBINE JAMAIS `left`/`right` avec `enter` dans le meme tour ! Deplace d'abord la selection, puis VERIFIE sur la capture suivante que le titre affiche correspond exactement a `class_fr` et `gender` avant d'envoyer `press(enter)`.
    - Si `creation_mode == "Personnalise"` : sur `mode_select`, choisis **Personnage sur mesure** (`down` puis `enter`), puis configure Portrait, Attributs (30 pts exacts), Competences, Don cible, Nom (`type_text`) et `Jouer`.
    - Si `creation_mode == "Rapide"` (ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) : sur `mode_select`, choisis `Personnage rapide` (`press(enter)`) ; les attributs/competences/dons sont verrouilles, passe directement a `Nom` puis `Jouer`.
    - Sur la popup `prologue_choice`, respecte `skip_prologue` (`false` = choisir **Jouer le prologue**).
 5. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
+   - Ecran des ATTRIBUTS (`attributes`) : les 6 lignes (`Force`, `Dexterite`, `Constitution`, `Intelligence`, `Sagesse`, `Charisme`) BOUCLENT (`Charisme` + `down` revient sur `Force`). Lis TOUJOURS la ligne actuellement surlignee (son nom est aussi affiche dans le panneau de description a droite) avant de compter `up`/`down` ; ne suppose JAMAIS que le curseur est revenu sur `Force`. NE PRESSE JAMAIS `enter` tant que `POINTS RESTANTS > 0` (sauf pour fermer une vraie popup centree `[ OK ]`). Valide avec `enter` UNIQUEMENT quand `POINTS RESTANTS = 0`.
+   - Ecran des COMPETENCES (`skills`) : au niveau 1, le rang MAXIMUM est **4** pour une competence de classe (1 pt/rang) et **2** pour une competence hors-classe (2 pts/rang — ex. `Reparation` et `Demolition` pour Sentinelle Jedi). Ne depasse JAMAIS ces plafonds (`repeat <= 4` en classe, `repeat <= 2` en hors-classe) et suis `skills_level1_targets` dans le build cible. Si une popup `[ OK ]` apparait apres `right`, cela signifie que la competence actuelle est DEJA AU MAXIMUM : ferme la popup avec `enter` seul, puis au tour suivant CHANGE DE LIGNE (`down`/`up`) et ne fais PLUS JAMAIS `right` sur cette competence. Valide avec `enter` uniquement quand `POINTS RESTANTS = 0`. En dernier recours apres blocage, utilise {"action": "macro", "args": {"name": "recommended_skills"}}.
 6. Ecran des DONS (mode Personnalise uniquement) :
    - Utilise D'ABORD {"action": "scan_feats", "args": {"count": 12, "direction": "down"}} pour lire 12 dons d'un coup sur une seule planche-contact ! Chaque ligne indique `#i (up K)` = le nombre exact d'appuis `up` pour revenir sur ce don.
    - `up`/`down` parcourent les lignes de dons (colonne 1). `right` ne valide PAS un don : il deplace le curseur en colonne 2 (rang II, niveau 4+ indisponible au niveau 1). Reste en colonne 1 (utilise `left` si tu es sur un rang II/III).
@@ -272,15 +278,27 @@ class CharacterCreationController:
         pending_scan_note: str = ""
         stage_counts: dict[str, int] = {}
         feats_fallback_used = False
+        skills_fallback_used = False
         has_confirmed_play = False
         loading_waits = 0
         intro_skips = 0
+        consecutive_stage_enters = 0
+        last_enter_stage = ""
+        stage_guard_note = ""
 
         def _screen_still(before: Any, after: Any) -> bool:
             try:
                 import kotor2_driver as _drv  # type: ignore[no-redef]
 
-                return _drv.compute_screen_diff_pct(before, after, center_only=True) < SCREEN_STILL_PCT
+                if _drv.compute_screen_diff_pct(before, after, center_only=True) >= SCREEN_STILL_PCT:
+                    return False
+                # Sur les menus statiques (attributs/competences), un changement de chiffre ne modifie que ~0.1-0.4%
+                # de luminance moyenne mais touche plusieurs cellules de la grille 16x12 : ne pas declencher de fausse stagnation.
+                if hasattr(_drv, "screen_change"):
+                    chg = _drv.screen_change(before, after)
+                    if int(chg.get("changed_cells") or 0) >= 2 and float(chg.get("diff_pct") or 0.0) >= 0.08:
+                        return False
+                return True
             except Exception:
                 return False
 
@@ -544,6 +562,9 @@ class CharacterCreationController:
                 prompt_parts.append(f"ECRAN CONNU (effets de touches deja mesures sur cet ecran) :\n{known_text}")
             if sondeur_notes:
                 prompt_parts.append("RAPPORT DU SONDEUR (test empirique sur l'ecran courant) :\n" + sondeur_notes[-1])
+            if stage_guard_note:
+                prompt_parts.append(f"ALERTE CONTROLEUR :\n{stage_guard_note}")
+                stage_guard_note = ""
             image_for_llm = img
             if pending_contact_sheet is not None:
                 image_for_llm = pending_contact_sheet
@@ -595,12 +616,43 @@ class CharacterCreationController:
                 flush=True,
             )
 
+            def _is_enter_press(item: Any) -> bool:
+                if not isinstance(item, dict):
+                    return False
+                a_dict = item.get("args") if isinstance(item.get("args"), dict) else {}
+                return (
+                    str(item.get("action") or "").strip().lower() == "press"
+                    and str(a_dict.get("key") or "").strip().lower() in ("enter", "return")
+                )
+
+            def _is_arrow_press(item: Any) -> bool:
+                if not isinstance(item, dict):
+                    return False
+                a_dict = item.get("args") if isinstance(item.get("args"), dict) else {}
+                return (
+                    str(item.get("action") or "").strip().lower() == "press"
+                    and str(a_dict.get("key") or "").strip().lower() in ("up", "down", "left", "right")
+                )
+
+            def _is_pure_validation(acts: list[Any]) -> bool:
+                if not acts or not isinstance(acts[0], dict):
+                    return False
+                first_act = str(acts[0].get("action") or "").strip().lower()
+                if first_act == "done":
+                    return True
+                return len(acts) == 1 and _is_enter_press(acts[0])
+
             model_step = str(decision.get("step") or "").strip().lower()
             if model_step in ("confirm", "prologue_choice", "ingame"):
                 has_confirmed_play = True
             if model_step:
                 stage_counts[model_step] = stage_counts.get(model_step, 0) + 1
-            if model_step and stage_counts.get(model_step, 0) >= MAX_STEPS_PER_STAGE:
+            stage_limit_hit = bool(model_step and stage_counts.get(model_step, 0) >= MAX_STEPS_PER_STAGE)
+            # Ne pas annuler une 18e reponse valide de validation (enter seul ou done) avant execution ;
+            # n'accorder qu'un seul pas de grace (au-dela de MAX_STEPS_PER_STAGE + 1, abandon garanti).
+            if stage_limit_hit and (
+                not _is_pure_validation(actions) or stage_counts.get(model_step, 0) > MAX_STEPS_PER_STAGE
+            ):
                 if model_step == "feats" and use_live and not feats_fallback_used:
                     feats_fallback_used = True
                     stage_counts[model_step] = 0
@@ -608,6 +660,16 @@ class CharacterCreationController:
                     try:
                         driver_mod.run_ui_macro("recommended_feat", remote_url=remote_url)
                         history.append("macro(recommended_feat:auto)")
+                    except Exception as exc:
+                        self._log("action_error", step=step_idx, action="macro", error=str(exc))
+                    continue
+                if model_step == "skills" and use_live and not skills_fallback_used:
+                    skills_fallback_used = True
+                    stage_counts[model_step] = 0
+                    self._log("skills_auto_recommended", step=step_idx, reason="stage_count_limit")
+                    try:
+                        driver_mod.run_ui_macro("recommended_skills", remote_url=remote_url)
+                        history.append("macro(recommended_skills:auto)")
                     except Exception as exc:
                         self._log("action_error", step=step_idx, action="macro", error=str(exc))
                     continue
@@ -621,6 +683,53 @@ class CharacterCreationController:
                     "game_state": last_gs,
                     "history": history,
                 }
+
+            # Garde class_select : ne jamais combiner deplacement (left/right) et validation (enter) dans le meme tour
+            if model_step == "class_select" and actions:
+                has_lr = any(
+                    isinstance(a, dict)
+                    and str(a.get("action") or "").strip().lower() == "press"
+                    and str((a.get("args") if isinstance(a.get("args"), dict) else {}).get("key") or "").strip().lower()
+                    in ("left", "right")
+                    for a in actions
+                )
+                has_ent = any(_is_enter_press(a) for a in actions)
+                if has_lr and has_ent:
+                    actions = [a for a in actions if not _is_enter_press(a)][:1]
+                    stage_guard_note = (
+                        "Sur class_select, ne combine JAMAIS left/right avec enter dans le meme tour : "
+                        "verifie d'abord la classe et le sexe affiches sur la capture suivante avant d'envoyer enter."
+                    )
+                    self._log("class_select_guard", step=step_idx, dropped_enter=True)
+                    history.append("guard(drop_class_select_enter)")
+
+            # Garde anti-boucle `enter` sur attributes/skills (Mistral confond le panneau de description droit avec une infobulle)
+            if model_step in ("attributes", "skills"):
+                if last_enter_stage != model_step:
+                    consecutive_stage_enters = 0
+                    last_enter_stage = model_step
+                has_leading_enter = bool(actions) and _is_enter_press(actions[0])
+                has_following_arrows = len(actions) > 1 and any(_is_arrow_press(a) for a in actions[1:])
+                if has_leading_enter and has_following_arrows:
+                    stage_guard_note = (
+                        "L'encadre a droite sur attributes/skills est un panneau de description PERMANENT, pas une infobulle. "
+                        "Ne presse JAMAIS `enter` avant des fleches : ferme une vraie popup [ OK ] avec `enter` SEUL."
+                    )
+                    if consecutive_stage_enters >= 1:
+                        actions = actions[1:]
+                        self._log("enter_loop_guard", step=step_idx, model_step=model_step, dropped_leading_enter=True)
+                        history.append("guard(drop_redundant_enter)")
+                    else:
+                        actions = [actions[0]]
+                        self._log("enter_loop_guard", step=step_idx, model_step=model_step, truncated_after_enter=True)
+                        history.append("guard(enter_alone_first)")
+                if any(_is_enter_press(a) for a in actions):
+                    consecutive_stage_enters += 1
+                else:
+                    consecutive_stage_enters = 0
+            else:
+                consecutive_stage_enters = 0
+                last_enter_stage = ""
 
             for act in actions[:6]:
                 if STOP_REQUEST_PATH.is_file():
@@ -637,7 +746,12 @@ class CharacterCreationController:
                     continue
                 name = str(act.get("action") or "").strip().lower()
                 args = act.get("args") if isinstance(act.get("args"), dict) else {}
-                history.append(f"{name}({args.get('name') or args.get('text') or args.get('key') or ''})")
+                _hist_arg = str(args.get("name") or args.get("text") or args.get("key") or "")
+                _hist_rep = args.get("repeat")
+                if name == "press" and _hist_rep not in (None, 1, "1"):
+                    history.append(f"{name}({_hist_arg} x{_hist_rep})")
+                else:
+                    history.append(f"{name}({_hist_arg})")
 
                 if name == "probe":
                     if sondeur_runs >= MAX_SONDEUR_RUNS:
