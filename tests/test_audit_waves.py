@@ -225,5 +225,143 @@ class TestAuditVague1(unittest.TestCase):
         self.assertEqual(executed[cg_mod.MAX_STEPS_PER_STAGE - 1], ("press", {"key": "enter"}))
 
 
+class TestAuditVague2(unittest.TestCase):
+    """Vague 2 : #1 (re-obs post-inference), #2 (clic hors fenetre), #6 (truncation/validation), #8 (coupure lots)."""
+
+    def test_v2_2_do_click_rejects_out_of_window_bounds(self) -> None:
+        import driver._win32_input as w32
+
+        clicked: list[tuple[int, int]] = []
+        orig_focus = w32.focus_kotor2
+        orig_send = w32.send_click
+        orig_facade = w32._facade
+        try:
+            w32._facade = lambda: None
+            w32.focus_kotor2 = lambda: {"left": 100, "top": 120, "width": 800, "height": 600}
+            w32.send_click = lambda sx, sy, **_kw: clicked.append((sx, sy))
+
+            bad = w32.do_click(955, 705)
+            self.assertFalse(bad.get("ok"))
+            self.assertEqual(bad.get("error"), "OUT_OF_WINDOW_BOUNDS")
+            self.assertEqual(clicked, [])
+
+            # Conversion normalisee depuis 1024x768 -> 800x600 avec origine negative
+            w32.focus_kotor2 = lambda: {"left": -800, "top": 50, "width": 800, "height": 600}
+            good = w32.do_click(512.0 / 1024.0, 384.0 / 768.0, norm=True)
+            self.assertTrue(good.get("ok"))
+            self.assertEqual(good.get("client"), [400, 300])
+            self.assertEqual(clicked, [(-400, 350)])
+        finally:
+            w32.focus_kotor2 = orig_focus
+            w32.send_click = orig_send
+            w32._facade = orig_facade
+
+    def test_v2_6_basalt_rejects_finish_reason_length(self) -> None:
+        from core.basalt_manager import BasaltHTTPBackend
+
+        client = BasaltHTTPBackend(base_url="http://127.0.0.1:9")
+
+        class FakeResp:
+            status_code = 200
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def json(self) -> dict[str, Any]:
+                return {
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"content": '{"thought":"x","actions":[{"action":"press","args":{"key":"right"}}'},
+                        }
+                    ]
+                }
+
+        client._session.post = lambda *_a, **_kw: FakeResp()  # type: ignore[method-assign]
+        with self.assertRaises(ValueError):
+            client.chat_json(system_prompt="s", user_text="u")
+
+    def test_v2_1_dialogue_discards_choice_when_dialogue_ends_during_llm(self) -> None:
+        dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
+        sent: list[tuple[str, Any]] = []
+
+        class FakeAdapter:
+            def observe(self) -> dict[str, Any]:
+                return {
+                    "game_state": {
+                        "fresh": True,
+                        "ingame": True,
+                        "dlg_active": True,
+                        "dlg_text": "Bonjour",
+                        "dlg_replies": ["1. Oui", "2. Non"],
+                        "dlg_reply_count": 2,
+                    },
+                    "ui_mode": "DIALOGUE_OR_CUTSCENE",
+                    "image": None,
+                }
+
+            def peek_state(self) -> dict[str, Any]:
+                # Le dialogue s'est ferme pendant l'inférence Mistral !
+                return {
+                    "game_state": {
+                        "fresh": True,
+                        "ingame": True,
+                        "dlg_active": False,
+                        "hud_visible": True,
+                    }
+                }
+
+            def execute(self, action: str, choice: Any = None, **_kw: Any) -> dict[str, Any]:
+                sent.append((action, choice))
+                return {"ok": True}
+
+        class FakeBackend:
+            def chat_json(self, **_kw: Any) -> dict[str, Any]:
+                return {"thought": "reply 2", "action": "reply", "choice": 2}
+
+        ctrl = dlg_mod.DialogueController(FakeBackend(), max_turns=2, driver_adapter=FakeAdapter())
+        res = ctrl.run()
+        self.assertEqual(res.get("status"), "DIALOGUE_ENDED")
+        self.assertEqual(sent, [])
+
+    def test_v2_8_advance_scan_combat_interrupts_batch(self) -> None:
+        pa_mod = load_nest_module("Joueur", "content/player_agent.py")
+        out = pa_mod._classify_action_outcome(
+            "advance_scan",
+            {"seconds": 5.0},
+            {"ok": True, "stop_reason": "COMBAT_OR_AUTOPAUSE", "game_state": {"combat": True}},
+        )
+        self.assertEqual(out["kind"], "interrupted")
+
+    def test_v2_6_chargen_rejects_disallowed_macro_and_empty_loop(self) -> None:
+        cg_mod = load_nest_module("Joueur", "content/chargen_controller.py")
+        executed: list[tuple[str, dict[str, Any]]] = []
+
+        class Adapter:
+            sessions_dir = SESSIONS_DIR
+
+            def observe(self) -> dict[str, Any]:
+                return {"game_state": {"fresh": False, "ingame": False}, "ui_mode": "CHARGEN", "image": None}
+
+            def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                executed.append((name, dict(args)))
+                return {"ok": True}
+
+        class BadMacroBackend:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def chat_json(self, **_kw: Any) -> dict[str, Any]:
+                self.n += 1
+                if self.n == 1:
+                    return {"step": "skills", "actions": [{"action": "macro", "args": {"name": "quit_clean"}}]}
+                return {}
+
+        ctrl = cg_mod.CharacterCreationController(BadMacroBackend(), max_steps=10, driver_adapter=Adapter())
+        res = ctrl.run()
+        self.assertEqual(executed, [])
+        self.assertEqual(res.get("status"), "EMPTY_DECISION_LOOP")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -491,6 +491,9 @@ class BasaltHTTPBackend:
                 choices = data.get("choices") or []
                 if not choices:
                     raise ValueError(f"Basalt returned empty choices: {data}")
+                finish_reason = str(choices[0].get("finish_reason") or "").strip().lower()
+                if finish_reason == "length":
+                    raise ValueError("Basalt response truncated (finish_reason=length).")
                 message = choices[0].get("message") or {}
                 content = message.get("content", "")
                 if isinstance(content, list):

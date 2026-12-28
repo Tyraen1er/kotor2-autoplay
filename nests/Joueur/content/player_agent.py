@@ -303,6 +303,14 @@ def _decision_invariants(gs: dict[str, Any] | None, ui_mode: str) -> dict[str, A
     state = gs or {}
     ingame_val = state.get("ingame") if "ingame" in state else state.get("in_game")
     norm_mode = _norm_ui_mode_for_invariant(ui_mode, state)
+    tx = state.get("target_x")
+    ty = state.get("target_y")
+    td = state.get("target_dist")
+    target_pos = (
+        round(float(tx), 1) if isinstance(tx, (int, float)) else None,
+        round(float(ty), 1) if isinstance(ty, (int, float)) else None,
+        round(float(td), 1) if isinstance(td, (int, float)) else None,
+    )
     return {
         "module": str(state.get("module") or "").strip().lower(),
         "ui_mode": norm_mode,
@@ -312,7 +320,7 @@ def _decision_invariants(gs: dict[str, Any] | None, ui_mode: str) -> dict[str, A
         # ne pas invalider une decision valide pour une simple expiration de `fresh` hors HUD_INGAME.
         "fresh": state.get("fresh") if norm_mode == "HUD_INGAME" else None,
         "paused": state.get("paused"),
-        "target": (state.get("target_valid"), state.get("target_name"), state.get("target_id")),
+        "target": (state.get("target_valid"), state.get("target_name"), state.get("target_id"), target_pos),
         "ingame": bool(ingame_val) if ingame_val is not None else None,
     }
 
@@ -382,11 +390,21 @@ def _execute_live_action(
 ) -> dict[str, Any]:
     act = action.strip().lower()
     if act == "press":
+        raw_key = str(args.get("key") or "").strip()
+        if not raw_key:
+            return {"ok": False, "error": "MISSING_KEY"}
+        try:
+            rep = int(args.get("repeat", 1))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "INVALID_REPEAT"}
+        if rep < 1:
+            return {"ok": False, "error": "INVALID_REPEAT"}
+        rep = min(12, rep)
         res = driver_mod.do_press(
-            str(args.get("key", "e")),
-            hold=float(args.get("hold", 0.08)),
-            repeat=int(args.get("repeat", 1)),
-            delay=float(args.get("delay", 0.12)),
+            raw_key,
+            hold=min(2.0, max(0.02, float(args.get("hold", 0.08)))),
+            repeat=rep,
+            delay=min(1.0, max(0.03, float(args.get("delay", 0.12)))),
             remote_url=remote_url,
         )
         if isinstance(res, dict):
@@ -395,9 +413,17 @@ def _execute_live_action(
             return res
         return {"ok": True}
     if act == "click":
+        try:
+            rx = float(args["x"])
+            ry = float(args["y"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "INVALID_CLICK_COORDS"}
+        if not (0.0 <= rx < 1024.0 and 0.0 <= ry < 768.0):
+            return {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [rx, ry]}
         res = driver_mod.do_click(
-            float(args.get("x", 512)),
-            float(args.get("y", 384)),
+            rx / 1024.0,
+            ry / 768.0,
+            norm=True,
             button=str(args.get("button", "left")),
             double=bool(args.get("double", False)),
             remote_url=remote_url,
@@ -542,11 +568,9 @@ def _classify_action_outcome(
             "target": target_desc,
         }
 
-    if act_name == "navigate" and isinstance(raw_res, dict):
+    if act_name in ("navigate", "advance_scan") and isinstance(raw_res, dict):
         ok_flag = res_dict.get("ok", True)
         end_gs = res_dict.get("game_state") if isinstance(res_dict.get("game_state"), dict) else {}
-        if ok_flag is True and (sr_up == "ARRIVED" or (not sr_up and "stop_reason" not in res_dict)):
-            return {"kind": "ok", "stop_reason": "ARRIVED", "reason": "", "target": target_desc}
 
         # Interruption legitime par COMBAT ou DIALOGUE (couper le lot pour reobserver sans presser r)
         is_combat_or_dlg_sr = sr_up in (
@@ -567,9 +591,18 @@ def _classify_action_outcome(
                 return {
                     "kind": "interrupted",
                     "stop_reason": sr_up or "INTERRUPTED",
-                    "reason": f"Navigation interrompue par {sr_up or 'evenement moteur'} avant arrivee",
+                    "reason": f"{act_name} interrompu par {sr_up or 'evenement moteur'}",
                     "target": target_desc,
                 }
+
+        if act_name == "advance_scan":
+            if ok_flag is False:
+                err_reason = str(res_dict.get("error") or res_dict.get("reason") or sr_raw or "advance_scan en echec")
+                return {"kind": "error", "stop_reason": sr_up or "ACTION_FAILED", "reason": err_reason, "target": target_desc}
+            return {"kind": "ok", "stop_reason": sr_up or "OK", "reason": "", "target": target_desc}
+
+        if ok_flag is True and (sr_up == "ARRIVED" or (not sr_up and "stop_reason" not in res_dict)):
+            return {"kind": "ok", "stop_reason": "ARRIVED", "reason": "", "target": target_desc}
 
         err_reason = str(
             res_dict.get("error")
@@ -1628,7 +1661,7 @@ def run_player_turn(
         step_had_action_error = False
         step_had_action_success = False
 
-        for act_item in raw_actions:
+        for act_item in raw_actions[:6]:
             if STOP_REQUEST_PATH.is_file():
                 return _stopped_report(step_idx)
             if not isinstance(act_item, dict):
@@ -1715,7 +1748,9 @@ def run_player_turn(
                     return _stopped_report(step_idx)
                 if dlg_res.get("ok"):
                     step_had_action_success = True
-                continue
+                else:
+                    step_had_action_error = True
+                break
 
             if act_name == "levelup":
                 lu_ctrl = LevelUpController(
@@ -1733,7 +1768,9 @@ def run_player_turn(
                     return _stopped_report(step_idx)
                 if lu_res.get("ok"):
                     step_had_action_success = True
-                continue
+                else:
+                    step_had_action_error = True
+                break
 
             is_load_first_save = act_name == "macro" and str(act_args.get("name", "")).strip().lower() == "load_first_save"
 
@@ -1903,6 +1940,8 @@ def run_player_turn(
                 peeked = _peek_fresh_post_action_state()
                 if peeked is not None:
                     gs_after_int, mode_after_int, fb_after_int = peeked
+                    prev_dlg_active = _is_dialogue_active(last_gs, last_ui_mode)
+                    prev_ui_mode = last_ui_mode
                     _confirm_pending_interaction(
                         gs_after_int,
                         mode_after_int,
@@ -1910,6 +1949,13 @@ def run_player_turn(
                     )
                     last_gs = gs_after_int
                     last_ui_mode = mode_after_int
+                    # Si l'interaction (ex. R) vient d'ouvrir un dialogue ou un ecran modal, couper le lot
+                    # pour ne pas envoyer des touches prevues pour l'ecran precedent (ex. 1)
+                    if (
+                        (_is_dialogue_active(last_gs, last_ui_mode) and not prev_dlg_active)
+                        or (last_ui_mode != prev_ui_mode)
+                    ):
+                        break
 
         # Mise a jour stricte de action_error_count a la fin du pas (P1 #3)
         if step_had_action_error:

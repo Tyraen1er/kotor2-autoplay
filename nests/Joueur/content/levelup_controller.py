@@ -362,39 +362,81 @@ class LevelUpController:
                         pending_scan_note = f"{scan_res.get('scanned', 0)} dons balayes."
                     break
 
+                act_res: Any = None
                 if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
-                    self.driver_adapter.execute(name, args)
+                    act_res = self.driver_adapter.execute(name, args)
                 elif use_live:
                     if name == "macro":
-                        driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
+                        act_res = driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
                     elif name == "click":
-                        driver_mod.do_click(
-                            float(args.get("x", 512)),
-                            float(args.get("y", 384)),
-                            double=bool(args.get("double", False)),
-                            remote_url=remote_url,
-                        )
+                        rx = float(args.get("x", 512))
+                        ry = float(args.get("y", 384))
+                        if not (0.0 <= rx < 1024.0 and 0.0 <= ry < 768.0):
+                            act_res = {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [rx, ry]}
+                        else:
+                            act_res = driver_mod.do_click(
+                                rx / 1024.0,
+                                ry / 768.0,
+                                norm=True,
+                                double=bool(args.get("double", False)),
+                                remote_url=remote_url,
+                            )
                     elif name == "scroll":
                         sx = float(args["x"]) if "x" in args and args["x"] is not None else None
                         sy = float(args["y"]) if "y" in args and args["y"] is not None else None
-                        driver_mod.do_scroll(
-                            int(args.get("clicks", -3)),
-                            x=sx,
-                            y=sy,
-                            remote_url=remote_url,
-                        )
+                        if sx is not None and sy is not None:
+                            if not (0.0 <= sx < 1024.0 and 0.0 <= sy < 768.0):
+                                act_res = {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [sx, sy]}
+                            else:
+                                act_res = driver_mod.do_scroll(
+                                    int(args.get("clicks", -3)),
+                                    x=sx / 1024.0,
+                                    y=sy / 768.0,
+                                    norm=True,
+                                    remote_url=remote_url,
+                                )
+                        else:
+                            act_res = driver_mod.do_scroll(
+                                int(args.get("clicks", -3)),
+                                remote_url=remote_url,
+                            )
                     elif name == "press":
-                        key = str(args.get("key", "enter"))
-                        try:
-                            repeat = max(1, min(12, int(args.get("repeat", 1) or 1)))
-                        except (TypeError, ValueError):
-                            repeat = 1
-                        for rep_idx in range(repeat):
-                            driver_mod.do_press(key, remote_url=remote_url)
-                            if rep_idx + 1 < repeat:
-                                time.sleep(0.15)
+                        key = str(args.get("key") or "").strip()
+                        if not key:
+                            act_res = {"ok": False, "error": "MISSING_KEY"}
+                        else:
+                            try:
+                                repeat = max(1, min(12, int(args.get("repeat", 1) or 1)))
+                            except (TypeError, ValueError):
+                                repeat = 1
+                            for rep_idx in range(repeat):
+                                act_res = driver_mod.do_press(key, remote_url=remote_url)
+                                if isinstance(act_res, dict) and (
+                                    act_res.get("stopped") is True
+                                    or act_res.get("status_code") == 423
+                                    or act_res.get("ok") is False
+                                ):
+                                    break
+                                if rep_idx + 1 < repeat:
+                                    time.sleep(0.15)
                     elif name == "wait":
                         time.sleep(min(8.0, max(0.2, float(args.get("seconds", 1.0)))))
+
+                if isinstance(act_res, dict) and (
+                    act_res.get("stopped") is True
+                    or act_res.get("status_code") == 423
+                    or str(act_res.get("status") or "").upper() == "STOPPED_BY_USER"
+                ):
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "STOPPED_BY_USER",
+                        "plan": self.plan,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+                if isinstance(act_res, dict) and act_res.get("ok") is False:
+                    break
 
         return {
             "ok": False,

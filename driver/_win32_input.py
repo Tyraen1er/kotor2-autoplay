@@ -762,8 +762,17 @@ def do_click(
         return r.json()
     drv = _facade()
     win = (drv.focus_kotor2 if drv else focus_kotor2)()
-    cx = int(round(x * win["width"])) if norm else int(round(x))
-    cy = int(round(y * win["height"])) if norm else int(round(y))
+    w_px = int(win.get("width") or 0)
+    h_px = int(win.get("height") or 0)
+    cx = int(round(x * w_px)) if norm else int(round(x))
+    cy = int(round(y * h_px)) if norm else int(round(y))
+    if w_px <= 0 or h_px <= 0 or cx < 0 or cy < 0 or cx >= w_px or cy >= h_px:
+        return {
+            "ok": False,
+            "error": "OUT_OF_WINDOW_BOUNDS",
+            "client": [cx, cy],
+            "window": [w_px, h_px],
+        }
     sx, sy = win["left"] + cx, win["top"] + cy
     try:
         (drv.send_click if drv else send_click)(sx, sy, button=button, hold=hold, double=double, backend=backend)
@@ -814,13 +823,23 @@ def do_scroll(
         return r.json()
     drv = _facade()
     win = (drv.focus_kotor2 if drv else focus_kotor2)()
+    w_px = int(win.get("width") or 0)
+    h_px = int(win.get("height") or 0)
     cx: int | None = None
     cy: int | None = None
     sx: int | None = None
     sy: int | None = None
     if x is not None and y is not None:
-        cx = int(round(x * win["width"])) if norm else int(round(x))
-        cy = int(round(y * win["height"])) if norm else int(round(y))
+        cx = int(round(x * w_px)) if norm else int(round(x))
+        cy = int(round(y * h_px)) if norm else int(round(y))
+        if w_px <= 0 or h_px <= 0 or cx < 0 or cy < 0 or cx >= w_px or cy >= h_px:
+            return {
+                "ok": False,
+                "error": "OUT_OF_WINDOW_BOUNDS",
+                "clicks": int(clicks),
+                "client": [cx, cy],
+                "window": [w_px, h_px],
+            }
         sx, sy = win["left"] + cx, win["top"] + cy
     if is_stop_requested():
         return {"ok": False, "stopped": True, "stop_reason": get_stop_reason(), "clicks": int(clicks)}
@@ -846,6 +865,17 @@ def do_capture(
             params={"grid": "1" if grid else "0", "focus": "1" if focus else "0"},
             timeout=15.0,
         )
+        if r.status_code == 404:
+            detail = ""
+            try:
+                body = r.json() if r.content else {}
+                if isinstance(body, dict):
+                    detail = str(body.get("error") or "").strip()
+            except Exception:
+                detail = ""
+            if detail:
+                raise RuntimeError(f"{detail} (HTTP 404 sur {remote_url}/capture)")
+            raise RuntimeError(f"Fenêtre KotOR 2 introuvable (HTTP 404 sur {remote_url}/capture)")
         r.raise_for_status()
         return Image.open(io.BytesIO(r.content)).convert("RGB")
     drv = _facade()

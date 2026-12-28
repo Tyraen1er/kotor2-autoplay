@@ -930,6 +930,40 @@ class DialogueController:
                     "summary": thought,
                 }
 
+            # Re-observation post-inference : ne jamais envoyer un chiffre sur le HUD si le dialogue s'est ferme
+            # ou si la liste des choix a change pendant l'appel Mistral.
+            post_gs: dict[str, Any] | None = None
+            if use_live and driver_mod is not None:
+                try:
+                    post_gs = driver_mod.read_game_state()
+                except Exception:
+                    post_gs = None
+            elif self.driver_adapter is not None:
+                for _peek_fn in ("peek_state", "read_game_state"):
+                    if hasattr(self.driver_adapter, _peek_fn):
+                        try:
+                            raw_p = getattr(self.driver_adapter, _peek_fn)() or {}
+                            post_gs = dict(raw_p.get("game_state") or raw_p.get("gs") or raw_p)
+                            break
+                        except Exception:
+                            pass
+            if isinstance(post_gs, dict) and post_gs:
+                if post_gs.get("dlg_active") is False and post_gs.get("hud_visible") is True:
+                    self._log_event("stale_dialogue_ended", turn=turn, action=action, choice=choice)
+                    return {
+                        "ok": True,
+                        "status": "DIALOGUE_ENDED",
+                        "turns": turn - 1,
+                        "choices_made": choices_made,
+                        "ended_ui_mode": "HUD_INGAME",
+                    }
+                post_count, post_replies = _extract_known_replies(post_gs)
+                if action == "reply" and post_count > 0 and (
+                    post_count != known_count or (replies_list and post_replies and post_replies != replies_list)
+                ):
+                    self._log_event("stale_dialogue_changed", turn=turn, choice=choice, prev_count=known_count, post_count=post_count)
+                    continue
+
             try:
                 self._execute_action(
                     action,

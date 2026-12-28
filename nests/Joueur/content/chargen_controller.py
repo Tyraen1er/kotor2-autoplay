@@ -46,6 +46,9 @@ SCREEN_STILL_PCT = 1.25
 MAX_SONDEUR_RUNS = 4
 MAX_MAIN_MENU_SHORTCUTS = 3
 MAX_STEPS_PER_STAGE = 18
+MAX_EMPTY_DECISIONS = 6
+CHARGEN_ALLOWED_ACTIONS = {"press", "click", "scroll", "type_text", "macro", "wait", "scan_feats", "probe", "done"}
+CHARGEN_ALLOWED_MACROS = {"new_game", "select_feat", "recommended_feat", "recommended_skills", "dismiss_popup"}
 ALREADY_IN_GAME_MESSAGE = (
     "Une partie est deja active; utilisez 'autoplay.py run' (option 2) pour reprendre."
 )
@@ -279,6 +282,7 @@ class CharacterCreationController:
         stage_counts: dict[str, int] = {}
         feats_fallback_used = False
         skills_fallback_used = False
+        empty_decision_streak = 0
         has_confirmed_play = False
         loading_waits = 0
         intro_skips = 0
@@ -325,7 +329,8 @@ class CharacterCreationController:
                 self._log("sondeur_error", step=step_idx, error=str(exc))
                 return
             sondeur_runs += 1
-            mouse_unlocked = True
+            if str(res.get("status") or "").strip().upper() != "NO_SCREEN":
+                mouse_unlocked = True
             self._log(
                 "sondeur_end",
                 step=step_idx,
@@ -599,9 +604,50 @@ class CharacterCreationController:
                 time.sleep(2.0)
                 continue
             backend_errors = 0
+            # Re-observation legere post-inference : si la partie vient d'entrer en jeu pendant l'appel LLM,
+            # ne pas appliquer des touches de creation de personnage sur le HUD.
+            if use_live:
+                try:
+                    post_gs = driver_mod.read_game_state()
+                    if is_in_game(post_gs, live=True) and observed_out_of_game:
+                        last_gs = post_gs
+                        self._log("post_llm_ingame_detected", step=step_idx, game_state=_gs_brief(post_gs))
+                        continue
+                except Exception:
+                    pass
+            elif self.driver_adapter is not None:
+                for _peek_fn in ("peek_state", "read_game_state"):
+                    if hasattr(self.driver_adapter, _peek_fn):
+                        try:
+                            post_raw = getattr(self.driver_adapter, _peek_fn)() or {}
+                            post_gs = dict(post_raw.get("game_state") or post_raw.get("gs") or post_raw)
+                            if is_in_game(post_gs, live=False) and observed_out_of_game:
+                                last_gs = post_gs
+                                self._log("post_llm_ingame_detected", step=step_idx, game_state=_gs_brief(post_gs))
+                                actions = []
+                                break
+                        except Exception:
+                            pass
+
             actions = decision.get("actions") or []
             if not isinstance(actions, list):
                 actions = []
+            if not actions:
+                empty_decision_streak += 1
+                self._log("empty_decision", step=step_idx, streak=empty_decision_streak)
+                if empty_decision_streak >= MAX_EMPTY_DECISIONS:
+                    self._log("empty_decision_give_up", step=step_idx, streak=empty_decision_streak)
+                    return {
+                        "ok": False,
+                        "steps": step_idx,
+                        "status": "EMPTY_DECISION_LOOP",
+                        "error": f"{empty_decision_streak} reponses vides consecutives sans action.",
+                        "build": self.build,
+                        "game_state": last_gs,
+                        "history": history,
+                    }
+                continue
+            empty_decision_streak = 0
             self._log(
                 "decision",
                 step=step_idx,
@@ -824,6 +870,23 @@ class CharacterCreationController:
                         "history": history,
                     }
 
+                if name not in CHARGEN_ALLOWED_ACTIONS:
+                    history[-1] = f"{name}_refuse(action inconnue)"
+                    self._log("action_error", step=step_idx, action=name, error="UNKNOWN_ACTION")
+                    break
+
+                if name == "macro":
+                    m_name = str(args.get("name") or "").strip().lower()
+                    if m_name not in CHARGEN_ALLOWED_MACROS:
+                        history[-1] = f"macro_refuse({m_name})"
+                        self._log("action_error", step=step_idx, action=name, error=f"DISALLOWED_MACRO:{m_name}")
+                        break
+
+                if name == "press" and not str(args.get("key") or "").strip():
+                    history[-1] = "press_refuse(missing_key)"
+                    self._log("action_error", step=step_idx, action=name, error="MISSING_KEY")
+                    break
+
                 if use_live and name in ("click", "scroll") and not mouse_unlocked and model_step != "class_select" and ui_mode != "MAIN_MENU":
                     history[-1] = f"{name}_refuse(clavier d'abord: utilise press, scan_feats, macro ou probe)"
                     self._log("mouse_refused", step=step_idx, ui_mode=ui_mode, action=name, args=args)
@@ -839,24 +902,43 @@ class CharacterCreationController:
                         if name == "macro":
                             act_res = driver_mod.run_ui_macro(str(args.get("name", "")), args=args, remote_url=remote_url)
                         elif name == "click":
-                            act_res = driver_mod.do_click(
-                                float(args.get("x", 512)),
-                                float(args.get("y", 384)),
-                                double=bool(args.get("double", False)),
-                                remote_url=remote_url,
-                            )
+                            rx = float(args.get("x", 512))
+                            ry = float(args.get("y", 384))
+                            if not (0.0 <= rx < 1024.0 and 0.0 <= ry < 768.0):
+                                act_res = {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [rx, ry]}
+                            else:
+                                act_res = driver_mod.do_click(
+                                    rx / 1024.0,
+                                    ry / 768.0,
+                                    norm=True,
+                                    double=bool(args.get("double", False)),
+                                    remote_url=remote_url,
+                                )
                         elif name == "scroll":
-                            act_res = driver_mod.do_scroll(
-                                int(args.get("clicks", -3)),
-                                x=float(args["x"]) if "x" in args and args["x"] is not None else None,
-                                y=float(args["y"]) if "y" in args and args["y"] is not None else None,
-                                remote_url=remote_url,
-                            )
+                            sx_raw = args.get("x")
+                            sy_raw = args.get("y")
+                            if sx_raw is not None and sy_raw is not None:
+                                rx, ry = float(sx_raw), float(sy_raw)
+                                if not (0.0 <= rx < 1024.0 and 0.0 <= ry < 768.0):
+                                    act_res = {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [rx, ry]}
+                                else:
+                                    act_res = driver_mod.do_scroll(
+                                        int(args.get("clicks", -3)),
+                                        x=rx / 1024.0,
+                                        y=ry / 768.0,
+                                        norm=True,
+                                        remote_url=remote_url,
+                                    )
+                            else:
+                                act_res = driver_mod.do_scroll(
+                                    int(args.get("clicks", -3)),
+                                    remote_url=remote_url,
+                                )
                         elif name == "press":
                             rep_cnt = min(12, max(1, int(args.get("repeat", 1))))
                             delay_s = max(0.03, min(0.5, float(args.get("delay", 0.09))))
                             act_res = driver_mod.do_press(
-                                str(args.get("key", "enter")),
+                                str(args["key"]).strip(),
                                 repeat=rep_cnt,
                                 delay=delay_s,
                                 remote_url=remote_url,
@@ -884,7 +966,11 @@ class CharacterCreationController:
                     self._log("action_error", step=step_idx, action=name, error=str(exc), action_s=round(time.monotonic() - t_act, 2))
                     break
 
-                if isinstance(act_res, dict) and (act_res.get("stopped") is True or act_res.get("status") == "STOPPED_BY_USER"):
+                if isinstance(act_res, dict) and (
+                    act_res.get("stopped") is True
+                    or act_res.get("status") == "STOPPED_BY_USER"
+                    or act_res.get("status_code") == 423
+                ):
                     self._log("stop", step=step_idx)
                     return {
                         "ok": False,
@@ -894,6 +980,11 @@ class CharacterCreationController:
                         "game_state": last_gs,
                         "history": history,
                     }
+
+                if isinstance(act_res, dict) and act_res.get("ok") is False:
+                    history[-1] = f"{name}(ECHEC: {act_res.get('error') or 'ok=False'})"
+                    self._log("action_error", step=step_idx, action=name, error=act_res.get("error") or "ok=False", action_s=round(time.monotonic() - t_act, 2))
+                    break
 
                 done_payload: dict[str, Any] = {"step": step_idx, "action": name, "action_s": round(time.monotonic() - t_act, 2)}
                 if isinstance(act_res, dict) and ("screen" in act_res or "client" in act_res):

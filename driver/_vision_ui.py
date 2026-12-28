@@ -372,12 +372,20 @@ def scan_list_titles(
         )
         return full_img.convert("RGB").crop(box)
 
+    stopped_mid_scan = False
     for idx in range(n):
         if stop_path.is_file():
+            stopped_mid_scan = True
             break
         if idx > 0:
-            drv.do_press(key, hold=0.05, backend=backend, remote_url=remote_url)
+            press_res = drv.do_press(key, hold=0.05, backend=backend, remote_url=remote_url)
+            if isinstance(press_res, dict) and press_res.get("stopped"):
+                stopped_mid_scan = True
+                break
             time.sleep(max(0.05, float(delay_s)))
+        if stop_path.is_file():
+            stopped_mid_scan = True
+            break
         img = drv.do_capture(grid=False, focus=(idx == 0), remote_url=remote_url)
         last_img = img
         crop = _crop_title(img)
@@ -388,6 +396,17 @@ def scan_list_titles(
                 break
         crops.append(crop)
         prev_crop_l = crop_l
+
+    if stopped_mid_scan or stop_path.is_file():
+        return {
+            "ok": False,
+            "stopped": True,
+            "stop_reason": "STOPPED_BY_USER",
+            "scanned": len(crops),
+            "step_key": key,
+            "contact_sheet": None,
+            "last_image": last_img,
+        }
 
     sheet = build_list_contact_sheet(crops, step_key=key)
     return {
