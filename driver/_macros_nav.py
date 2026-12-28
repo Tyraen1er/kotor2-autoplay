@@ -300,7 +300,8 @@ def _motion_key(
     tick = drv._tick_ms()
     deadline = time.monotonic() + 0.8
     while time.monotonic() < deadline:
-        time.sleep(0.05)
+        if not interruptible_sleep(0.05):
+            raise _StopMotion("STOPPED_BY_USER")
         gs = _motion_state(module, stop_on_combat, ignore_existing_combat=ignore_existing_combat)
         if 0 < (gs["tick"] - tick) % (2**32) < 2**31:
             return gs
@@ -310,9 +311,21 @@ def _motion_key(
 def _bounce(count: int, interact: bool, **motion: Any) -> dict[str, Any]:
     if interact:
         selected = _motion_key("e", 0.06, **motion)
-        if selected["target_valid"]:
-            _motion_key("r", 0.08, **motion)
-            raise _StopMotion("INTERACTION")
+        if selected.get("target_valid") and not selected.get("combat"):
+            tname = str(selected.get("target_name") or "").strip().lower()
+            party_names = {
+                str(m.get("name") or "").strip().lower()
+                for m in (selected.get("party_members") or [])
+                if isinstance(m, dict) and m.get("name")
+            }
+            # Ne pas appuyer aveuglement sur 'r' si la cible cyclee est un compagnon ou une creature vivante (target_hp > 0)
+            is_companion = bool(tname and tname in party_names)
+            t_hp = selected.get("target_hp")
+            t_max = selected.get("target_max_hp")
+            is_living_creature = isinstance(t_hp, int) and isinstance(t_max, int) and t_max > 0 and t_hp > 0 and "porte" not in tname and "door" not in tname and "sas" not in tname
+            if not is_companion and not is_living_creature:
+                _motion_key("r", 0.08, **motion)
+                raise _StopMotion("INTERACTION")
     _motion_key("s", 0.22, **motion)
     return _motion_key("a" if count % 2 else "d", 0.34 if count <= 2 else 0.55, **motion)
 
@@ -332,13 +345,20 @@ def advance_and_scan(
     t0 = time.monotonic()
     bounces = steps_done = 0
     stop_reason = "TIME_REACHED"
+    unpaused_by_us = False
     try:
         if use_state:
             gs = _motion_state(motion["module"], start=True)
-            gs = drv._set_pause(gs, False, backend, remote_url)
+            if gs.get("paused") is True:
+                gs = drv._set_pause(gs, False, backend, remote_url)
+                unpaused_by_us = True
+            else:
+                gs = drv._set_pause(gs, False, backend, remote_url)
         else:
             prev_img = drv.do_capture(focus=True, remote_url=remote_url)
         while time.monotonic() - t0 < max_seconds:
+            if is_stop_requested():
+                raise _StopMotion("STOPPED_BY_USER")
             pulse = min(0.45, max_seconds - (time.monotonic() - t0))
             if pulse < 0.1:
                 break
@@ -361,8 +381,18 @@ def advance_and_scan(
                     break
                 bounces += 1
                 gs = _bounce(bounces, try_interact, **motion)
+    except StoppedByUser:
+        stop_reason = "STOPPED_BY_USER"
     except _StopMotion as stop:
         stop_reason = str(stop)
+    finally:
+        if unpaused_by_us and not is_stop_requested():
+            try:
+                gs_rep = drv.read_game_state()
+                if gs_rep.get("paused") is False and control_issue(gs_rep) is None:
+                    drv._set_pause(gs_rep, True, backend, remote_url)
+            except Exception:
+                pass
 
     diffs = drv.diff_all_logs()
     return {
@@ -426,15 +456,22 @@ def navigate_to(
     t0 = time.monotonic()
     wp_idx = bounces = 0
     stop_reason = "TIMEOUT"
+    error_msg = ""
     goal: dict[str, Any] = {}
     waypoints: list[tuple[float, float]] = []
     auto_solo_toggled = False
+    unpaused_by_us = False
     csize = _resolve_client_size(remote_url=remote_url)
 
     def _toggle_solo_click() -> None:
+        if is_stop_requested():
+            raise _StopMotion("STOPPED_BY_USER")
         sx, sy = scale_coords_1024(832, 740, csize)
-        drv.do_click(sx, sy, backend=backend, remote_url=remote_url)
-        time.sleep(0.2)
+        c_res = drv.do_click(sx, sy, backend=backend, remote_url=remote_url)
+        if isinstance(c_res, dict) and c_res.get("stopped"):
+            raise _StopMotion("STOPPED_BY_USER")
+        if not interruptible_sleep(0.2):
+            raise _StopMotion("STOPPED_BY_USER")
 
     try:
         gs_probe = drv.read_game_state()
@@ -464,7 +501,11 @@ def navigate_to(
         )
         start_xy = (gs["x"], gs["y"])
         if amap:
-            goal = amap.resolve_target(target, x=x, y=y, from_xy=start_xy, exclude_keys=exclude_keys)
+            try:
+                goal = amap.resolve_target(target, x=x, y=y, from_xy=start_xy, exclude_keys=exclude_keys)
+            except ValueError as exc:
+                error_msg = str(exc)
+                raise _StopMotion("TARGET_NOT_FOUND") from exc
             waypoints = amap.plan_path(start_xy, (goal["x"], goal["y"]))
         elif x is not None and y is not None:
             goal = {"label": f"({x:.1f}, {y:.1f})", "kind": "coords", "x": x, "y": y}
@@ -478,8 +519,12 @@ def navigate_to(
         turn_rate = 2.6
         calibrated = False
         if math.hypot(gx - gs["x"], gy - gs["y"]) > stop_dist:
+            was_paused = gs.get("paused") is True
             gs = drv._set_pause(gs, False, backend, remote_url)
+            unpaused_by_us = was_paused or True
         while time.monotonic() - t0 < max_seconds:
+            if is_stop_requested():
+                raise _StopMotion("STOPPED_BY_USER")
             px, py = gs["x"], gs["y"]
             if math.hypot(gx - px, gy - py) <= stop_dist:
                 stop_reason = "ARRIVED"
@@ -497,17 +542,26 @@ def navigate_to(
             err = _angle_diff_rad(math.atan2(wy - py, wx - px), yaw)
             if abs(err) > math.radians(22):
                 key = "a" if err * turn_sign > 0 else "d"
-                hold = min(0.5, max(0.07, abs(err) / turn_rate))
+                hold = min(0.65, max(0.07, abs(err) / turn_rate))
                 gs = _motion_key(key, hold, **motion)
                 prev_px, prev_py = gs["x"], gs["y"]
-                gs = _motion_key("w", min(0.32, max(0.18, dist / 6.0)), **motion)
-                if not calibrated and hold >= 0.10 and gs.get("yaw_deg") is not None:
+                # Si la cible est derriere (>95 deg), mini impulsion 'w' pour aligner le cap sans foncer dans un mur
+                if abs(err) > math.radians(95):
+                    w_hold = 0.08
+                elif abs(err) > math.radians(55):
+                    w_hold = 0.14
+                else:
+                    w_hold = min(0.28, max(0.16, dist / 6.0))
+                gs = _motion_key("w", w_hold, **motion)
+                moved = math.hypot(gs["x"] - prev_px, gs["y"] - prev_py)
+                # Ne calibrer turn_sign/turn_rate que sur deplacement libre (jamais contre un mur !)
+                if not calibrated and hold >= 0.10 and moved >= 0.14 and gs.get("yaw_deg") is not None:
                     delta = _angle_diff_rad(math.radians(gs["yaw_deg"]), yaw)
                     if abs(delta) > math.radians(6):
                         turn_rate = min(5.5, max(1.0, abs(delta) / hold))
                         turn_sign = 1.0 if (key == "a") == (delta > 0) else -1.0
                         calibrated = True
-                if math.hypot(gs["x"] - prev_px, gs["y"] - prev_py) < 0.14:
+                if w_hold >= 0.14 and moved < 0.14:
                     bounces += 1
                     if bounces >= 2 and not auto_solo_toggled and _is_companion_blocking_ahead(gs):
                         _toggle_solo_click()
@@ -531,8 +585,18 @@ def navigate_to(
                     and math.hypot(p["x"] - px, p["y"] - py) < 2.5 for p in amap.pois
                 )
                 gs = _bounce(bounces, bool(near_door), **motion)
+    except StoppedByUser:
+        stop_reason = "STOPPED_BY_USER"
     except _StopMotion as stop:
         stop_reason = str(stop)
+    finally:
+        if unpaused_by_us and not is_stop_requested():
+            try:
+                gs_rep = drv.read_game_state()
+                if gs_rep.get("paused") is False and control_issue(gs_rep) is None:
+                    drv._set_pause(gs_rep, True, backend, remote_url)
+            except Exception:
+                pass
 
     gs_end = drv.read_game_state()
     diffs = drv.diff_all_logs()
@@ -540,12 +604,15 @@ def navigate_to(
     end_sec = None
     if amap and not control_issue(gs_end, amap.module) and None not in end_xy:
         end_sec = amap.world_to_sector(*end_xy)
-    return {
+    out: dict[str, Any] = {
         "ok": stop_reason in ("ARRIVED", "COMBAT_OR_AUTOPAUSE", "INTERACTION"),
         "stopped": stop_reason == "STOPPED_BY_USER",
         "mode": "telemetry_sector_nav",
         "stop_reason": stop_reason,
         "goal": goal,
+        "poi_key": str(goal.get("poi_key") or ""),
+        "substituted": bool(goal.get("substituted", False)),
+        "ambiguous_candidates": list(goal.get("ambiguous_candidates") or []),
         "waypoints_count": len(waypoints),
         "waypoint_reached_idx": wp_idx,
         "wall_bounces": bounces,
@@ -557,6 +624,9 @@ def navigate_to(
         "feedback_log_diff": diffs["feedback_log"],
         "game_state": gs_end,
     }
+    if error_msg:
+        out["error"] = error_msg
+    return out
 
 
 def run_combat_rounds(

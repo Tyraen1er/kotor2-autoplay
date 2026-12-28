@@ -501,6 +501,150 @@ class TestPiloteMoteur(unittest.TestCase):
         self.assertEqual(sent_inputs[3][2], drv.MOUSEEVENTF_LEFTDOWN)
         self.assertEqual(sent_inputs[4][2], drv.MOUSEEVENTF_LEFTUP)
 
+    def test_do_capture_404_surfaces_driver_error_message(self) -> None:
+        """do_capture sur HTTP 404 remonte le message JSON du serveur ('Fenêtre KotOR 2 introuvable') et HTTP 404."""
+        import driver.kotor2_driver as drv
+
+        class Fake404:
+            status_code = 404
+            content = b'{"error": "Fen\\u00eatre KotOR 2 introuvable."}'
+
+            def json(self) -> dict[str, str]:
+                return {"error": "Fenêtre KotOR 2 introuvable."}
+
+            def raise_for_status(self) -> None:
+                raise AssertionError("raise_for_status ne doit pas masquer le detail 404")
+
+        with mock.patch("driver._win32_input.requests.get", return_value=Fake404()):
+            with self.assertRaises(RuntimeError) as ctx:
+                drv.do_capture(remote_url="http://127.0.0.1:8081")
+        self.assertIn("introuvable", str(ctx.exception).lower())
+        self.assertIn("404", str(ctx.exception))
+
+    def test_navigation_fixes_repause_target_not_found_bounce_and_poi_key_precision(self) -> None:
+        """Verifie les 7 correctifs navigation (re-pause, TARGET_NOT_FOUND, StoppedByUser, _bounce, .2f/.1f, graphe)."""
+        import driver.kotor2_driver as drv
+        import driver.sector_map as sm
+
+        amap = sm.AreaSectorMap(
+            {
+                "module": "101per",
+                "grid_cols": 10,
+                "grid_rows": 10,
+                "map_calib": {
+                    "north_axis": 0,
+                    "world_pt1_x": 0.0,
+                    "world_pt1_y": 0.0,
+                    "world_pt2_x": 100.0,
+                    "world_pt2_y": 100.0,
+                    "map_pt1_x": 0.0,
+                    "map_pt1_y": 0.0,
+                    "map_pt2_x": 1.0,
+                    "map_pt2_y": 1.0,
+                },
+                "pois": [
+                    {"kind": "door", "tag": "PeragusDoor1", "x": 10.0, "y": 10.0, "sector": "B2", "locked": False},
+                    {"kind": "door", "tag": "LockedDoor", "x": 15.0, "y": 15.0, "sector": "B2", "locked": True},
+                    {"kind": "enemy", "tag": "Droid1", "x": 15.0, "y": 15.0, "sector": "B2"},
+                ],
+                "waypoints": [
+                    {"kind": "waypoint", "tag": "wp_mid", "x": 3.0, "y": 3.0, "sector": "A1"},
+                ],
+            }
+        )
+
+        # 1. poi_key .2f matche la cle .1f en ciblage direct ET en exclude_keys
+        g_2f = amap.resolve_target("101per:door:peragusdoor1@10.00,10.00")
+        self.assertEqual(g_2f["poi_key"], "101per:door:peragusdoor1@10.0,10.0")
+        with self.assertRaises(ValueError):
+            amap.resolve_target("PeragusDoor1", exclude_keys={"101per:door:peragusdoor1@10.00,10.00"})
+
+        # 2. _try_sector ignore les portes verrouillees et les ennemis
+        g_sec = amap.resolve_target("B2")
+        self.assertEqual(g_sec["poi_key"], "101per:door:peragusdoor1@10.0,10.0")
+
+        # 3. _plan_on_waypoint_graph n'ecrase plus par une ligne droite au-dela de 3.5 m
+        wps = amap._plan_on_waypoint_graph((0.0, 0.0), (6.0, 6.0))
+        self.assertGreaterEqual(len(wps), 2)
+        self.assertEqual(wps[0], (3.0, 3.0))
+
+        # 4. navigate_to attrape TARGET_NOT_FOUND et StoppedByUser proprement, et remet en pause a la sortie
+        base_gs = {
+            "available": True,
+            "fresh": True,
+            "age_s": 0.05,
+            "ingame": True,
+            "leader_valid": True,
+            "hud_visible": True,
+            "module": "101per",
+            "paused": True,
+            "pause_mask": 2,
+            "combat": False,
+            "tick": 100,
+            "x": 0.0,
+            "y": 0.0,
+            "yaw_deg": 45.0,
+        }
+        tmp_map = Path(tempfile.mkdtemp(prefix="k2_nav_fix_")) / "map.json"
+        try:
+            amap.save(tmp_map)
+            with (
+                mock.patch.object(drv, "mark_all_logs"),
+                mock.patch.object(drv, "diff_all_logs", return_value={"combat_log": "", "feedback_log": ""}),
+                mock.patch.object(drv, "read_game_state", return_value=dict(base_gs)),
+                mock.patch.object(drv, "find_kotor2_window", return_value=None),
+            ):
+                res_nf = drv.navigate_to(target="InexistantXYZ", map_path=tmp_map)
+            self.assertFalse(res_nf["ok"])
+            self.assertEqual(res_nf["stop_reason"], "TARGET_NOT_FOUND")
+            self.assertIn("error", res_nf)
+
+            pause_calls: list[bool] = []
+
+            def _fake_set_pause(gs: dict[str, object], paused: bool, *_a: object, **_kw: object) -> dict[str, object]:
+                pause_calls.append(paused)
+                return {**gs, "paused": paused, "pause_mask": 2 if paused else 0}
+
+            states = [
+                dict(base_gs),
+                dict(base_gs),
+                dict(base_gs, paused=False, pause_mask=0, x=10.0, y=10.0),
+                dict(base_gs, paused=True, pause_mask=2, x=10.0, y=10.0),
+            ]
+            with (
+                mock.patch.object(drv, "mark_all_logs"),
+                mock.patch.object(drv, "diff_all_logs", return_value={"combat_log": "", "feedback_log": ""}),
+                mock.patch.object(drv, "read_game_state", side_effect=states),
+                mock.patch.object(drv, "_set_pause", side_effect=_fake_set_pause),
+                mock.patch.object(drv, "find_kotor2_window", return_value=None),
+                mock.patch("driver._macros_nav._motion_key", side_effect=drv.StoppedByUser("hotkey:F12")),
+            ):
+                res_stop = drv.navigate_to(target="door:PeragusDoor1", map_path=tmp_map)
+            self.assertTrue(res_stop["stopped"])
+            self.assertEqual(res_stop["stop_reason"], "STOPPED_BY_USER")
+            self.assertEqual(pause_calls, [False, True])
+        finally:
+            shutil.rmtree(tmp_map.parent, ignore_errors=True)
+
+        # 5. _bounce ne presse JAMAIS 'r' sur un compagnon ou une creature vivante
+        pressed_keys: list[str] = []
+
+        def _fake_mkey(k: str, _hold: float, **_kw: object) -> dict[str, object]:
+            pressed_keys.append(k)
+            return {
+                "target_valid": True,
+                "combat": False,
+                "target_name": "Atton",
+                "target_hp": 40,
+                "target_max_hp": 40,
+                "party_members": [{"name": "Atton"}],
+            }
+
+        with mock.patch("driver._macros_nav._motion_key", side_effect=_fake_mkey):
+            drv._bounce(1, interact=True, module="101per", backend="scan", remote_url=None)
+        self.assertNotIn("r", pressed_keys)
+        self.assertEqual(pressed_keys, ["e", "s", "a"])
+
 
 if __name__ == "__main__":
     unittest.main()

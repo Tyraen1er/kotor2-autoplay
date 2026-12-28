@@ -82,6 +82,28 @@ def make_poi_key(
     return f"{mod}:{k}:{t}@{float(x):.1f},{float(y):.1f}"
 
 
+def _poi_keys_equivalent(k1: str, k2: str) -> bool:
+    """Compare deux poi_key en tolerant la precision de coordonnees (.1f vs .2f, <= 0.15 m)."""
+    a = str(k1 or "").strip().lower()
+    b = str(k2 or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if "@" not in a or "@" not in b:
+        return False
+    pa, ca = a.rsplit("@", 1)
+    pb, cb = b.rsplit("@", 1)
+    if pa != pb or "," not in ca or "," not in cb:
+        return False
+    try:
+        ax, ay = (float(v) for v in ca.split(",", 1))
+        bx, by = (float(v) for v in cb.split(",", 1))
+        return math.hypot(ax - bx, ay - by) <= 0.15
+    except ValueError:
+        return False
+
+
 def _ensure_poi_keys(module: str, entries: list[dict[str, Any]]) -> None:
     for entry in entries:
         if not entry.get("poi_key"):
@@ -259,13 +281,13 @@ class AreaSectorMap:
         excluded = {str(k).strip().lower() for k in (exclude_keys or ()) if str(k).strip()}
         all_entries = [
             p for p in (self.pois + self.waypoints)
-            if str(p.get("poi_key", "")).lower() not in excluded
+            if not any(_poi_keys_equivalent(str(p.get("poi_key", "")), ek) for ek in excluded)
         ]
 
-        # 0. Correspondance directe par cle d'instance stable `poi_key`
+        # 0. Correspondance directe par cle d'instance stable `poi_key` (tolere .1f et .2f)
         for p in all_entries:
             pkey = str(p.get("poi_key", ""))
-            if pkey and pkey.lower() == ql:
+            if pkey and _poi_keys_equivalent(pkey, ql):
                 return {
                     "label": f"{p.get('tag') or p.get('name')} [{p.get('sector')}]",
                     "kind": str(p.get("kind", "poi")),
@@ -291,6 +313,13 @@ class AreaSectorMap:
                 typed_in_sec = [p for p in in_sec if str(p.get("kind", "")).lower() in preferred_kinds]
                 if typed_in_sec:
                     in_sec = typed_in_sec
+            else:
+                safe_in_sec = [
+                    p for p in in_sec
+                    if str(p.get("kind", "")).lower() != "enemy"
+                    and not (str(p.get("kind", "")).lower() == "door" and p.get("locked"))
+                ]
+                in_sec = safe_in_sec
             if in_sec:
                 cx, cy = self.sector_center_world(sec_code)
                 best = min(in_sec, key=lambda p: math.hypot(p["x"] - cx, p["y"] - cy))
@@ -599,7 +628,7 @@ class AreaSectorMap:
         self, start_xy: tuple[float, float], goal_xy: tuple[float, float]
     ) -> list[tuple[float, float]]:
         direct_dist = math.hypot(goal_xy[0] - start_xy[0], goal_xy[1] - start_xy[1])
-        if direct_dist <= 9.0:
+        if direct_dist <= 3.5:
             return [(round(goal_xy[0], 2), round(goal_xy[1], 2))]
 
         nodes: list[tuple[float, float]] = [start_xy]
@@ -607,7 +636,8 @@ class AreaSectorMap:
             kind = p.get("kind")
             if kind == "door" and p.get("locked"):
                 continue
-            if kind in ("waypoint", "map_note", "door", "workbench", "terminal", "transition"):
+            # Uniquement les vrais noeuds de transit (couloirs, portes ouvertes, transitions — pas les objets contre les murs)
+            if kind in ("waypoint", "map_note", "door", "transition"):
                 nodes.append((float(p["x"]), float(p["y"])))
         nodes.append(goal_xy)
 

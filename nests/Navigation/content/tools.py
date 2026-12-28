@@ -47,6 +47,7 @@ def _summarize_amap(
     doors = [
         {
             "tag": p.get("tag", ""),
+            "poi_key": p.get("poi_key", ""),
             "sector": p.get("sector", ""),
             "x": p.get("x", 0.0),
             "y": p.get("y", 0.0),
@@ -59,6 +60,7 @@ def _summarize_amap(
     exits = [
         {
             "tag": p.get("tag", ""),
+            "poi_key": p.get("poi_key", ""),
             "sector": p.get("sector", ""),
             "linked_to_module": p.get("linked_to_module", ""),
             "x": p.get("x", 0.0),
@@ -72,6 +74,7 @@ def _summarize_amap(
             {
                 "kind": p.get("kind", "poi"),
                 "tag": p.get("tag", ""),
+                "poi_key": p.get("poi_key", ""),
                 "name": p.get("name", ""),
                 "sector": p.get("sector", ""),
                 "distance": round(math.hypot(float(p.get("x", 0.0)) - px, float(p.get("y", 0.0)) - py), 2),
@@ -158,6 +161,7 @@ def plan_route(
     y: float | None = None,
     map_path: str = "",
     module_hint: str = "",
+    exclude_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     """Planifie un itineraire multi-waypoints depuis la carte sectorisee et liste les portes sur le trajet."""
     path = Path(map_path) if map_path else _get_default_map_json()
@@ -184,7 +188,7 @@ def plan_route(
         pc = amap.pc_initial or {}
         sx = float(x) if x is not None else float(pc.get("x", 0.0))
         sy = float(y) if y is not None else float(pc.get("y", 0.0))
-        goal = amap.resolve_target(target, from_xy=(sx, sy))
+        goal = amap.resolve_target(target, from_xy=(sx, sy), exclude_keys=exclude_keys)
         waypoints = amap.plan_path((sx, sy), (goal["x"], goal["y"]))
 
         pts = [(sx, sy)] + list(waypoints)
@@ -206,6 +210,7 @@ def plan_route(
             if near:
                 info = {
                     "tag": p.get("tag", ""),
+                    "poi_key": p.get("poi_key", ""),
                     "sector": p.get("sector", ""),
                     "locked": bool(p.get("locked", False)),
                     "linked_to_module": p.get("linked_to_module", ""),
