@@ -512,9 +512,9 @@ def plan_character_creation_build(
     archetype: str = "sentinel_balanced",
     name: str = "Exile",
     ruleset: str = "auto",
-    creation_mode: str = "Rapide",
+    creation_mode: str = "Personnalise",
 ) -> dict[str, Any]:
-    """Genere un plan complet de creation de personnage KotOR 2 (mode Rapide par defaut, ou Personnalise 30 pts)."""
+    """Genere un plan complet de creation de personnage KotOR 2 (mode Personnalise 30 pts par defaut, ou Rapide)."""
     key = (archetype or "sentinel_balanced").strip().lower()
     if key not in _CHARGEN_ARCHETYPES:
         key = "sentinel_balanced"

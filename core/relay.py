@@ -31,6 +31,7 @@ _TERMINAL_STATUSES = {
     "BLOCKED",
     "BACKEND_ERROR",
     "ACTION_ERROR",
+    "GAME_NOT_RUNNING",
 }
 
 

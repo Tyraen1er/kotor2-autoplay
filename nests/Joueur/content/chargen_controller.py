@@ -106,9 +106,9 @@ Regles :
 1. Propose 1 a 3 actions precises par tour.
 2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur `MAIN_MENU` (qui ignore Entree), sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
 3. Si une fenetre d'aide, infobulle ou avertissement bloque l'ecran, ferme-la TOUJOURS avec {"action": "press", "args": {"key": "enter"}} (jamais a la souris).
-4. MODE PERSONNAGE RAPIDE (si `creation_mode == "Rapide"` ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) :
-   - Sur `mode_select`, choisis `Personnage rapide` (`press(enter)`).
-   - Sur l'ecran recapitulatif (`Portrait`, `Nom`, `Jouer`), les attributs/competences/dons sont VERROUILLES et deja valides : N'ESSAIE JAMAIS de les modifier ! Passe directement a `Nom` (`down` puis `enter`), saisis le nom (`type_text` puis `enter`), puis selectionne `Jouer` (`down` puis `enter`).
+4. MODE DE CREATION (`creation_mode` dans le build cible) :
+   - Si `creation_mode == "Personnalise"` : sur `mode_select`, choisis **Personnage sur mesure** (`down` puis `enter`), puis configure Portrait, Attributs (30 pts exacts), Competences, Don cible, Nom (`type_text`) et `Jouer`.
+   - Si `creation_mode == "Rapide"` (ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) : sur `mode_select`, choisis `Personnage rapide` (`press(enter)`) ; les attributs/competences/dons sont verrouilles, passe directement a `Nom` puis `Jouer`.
    - Sur la popup `prologue_choice`, respecte `skip_prologue` (`false` = choisir **Jouer le prologue**).
 5. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
 6. Ecran des DONS (mode Personnalise uniquement) :

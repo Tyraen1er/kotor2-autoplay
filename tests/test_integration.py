@@ -393,3 +393,47 @@ class Integration(unittest.TestCase):
         self.assertNotEqual(rep.status, "ACTION_ERROR")
         backend.chat_json.assert_not_called()
 
+    def test_game_not_running_blocks_run_and_player_and_chargen_defaults_full(self):
+        # 1. Creation de personnage complete (Personnalise) par defaut
+        rules = load("Regles-Jeu", "content/tools.py")
+        plan = rules.plan_character_creation_build()
+        self.assertEqual(plan["creation_mode"], "Personnalise")
+        self.assertFalse(plan["skip_prologue"])
+
+        # 2. autoplay.py run refuse de demarrer (code 4) si :8081/status renvoie window=None
+        with (patch.object(autoplay, "_rearm_live_session_under_lock", return_value=(True, "ok")),
+              patch("requests.get") as get,
+              patch.object(autoplay, "SequentialRelayOrchestrator") as relay):
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"window": None}
+            self.assertEqual(autoplay.main(["run", "--continuous"]), 4)
+            relay.assert_not_called()
+
+        # 2b. Avec --auto-launch (choix [2] de launch_all.bat), lance KotOR 2 + charge la 1re save puis demarre le relais
+        with (patch.object(autoplay, "_rearm_live_session_under_lock", return_value=(True, "ok")),
+              patch.object(autoplay, "_ensure_game_running_for_continue", return_value=(True, "loaded_first_save")) as ensure_game,
+              patch.object(autoplay, "SequentialRelayOrchestrator") as relay):
+            relay.return_value.run.return_value = {"status": "DONE"}
+            self.assertEqual(autoplay.main(["run", "--continuous", "--auto-launch"]), 0)
+            ensure_game.assert_called_once_with(False)
+            relay.return_value.run.assert_called_once()
+
+        # 3. player_agent.run_player_turn coupe en GAME_NOT_RUNNING (0 appel Mistral) sur 404 capture repete
+        player = load("Joueur", "content/player_agent.py")
+        fake_drv = SimpleNamespace(
+            resolve_remote_url=Mock(return_value="http://127.0.0.1:8081"),
+            mark_all_logs=Mock(),
+            read_game_state=Mock(return_value={"available": True, "fresh": False, "raw": {}}),
+            diff_all_logs=Mock(return_value={"combat_log": "", "feedback_log": ""}),
+            do_capture=Mock(side_effect=RuntimeError("404 Client Error: Not Found for url: http://127.0.0.1:8081/capture")),
+            interruptible_sleep=Mock(return_value=True),
+        )
+        backend = Mock()
+        with (patch.dict(sys.modules, {"kotor2_driver": fake_drv}),
+              patch.object(player, "log_player_event")):
+            rep = player.run_player_turn(backend, max_steps=4, dry_run=False, continuous=True)
+        self.assertEqual(rep.status, "GAME_NOT_RUNNING")
+        self.assertEqual(rep.to_nest, "Organisateur")
+        backend.chat_json.assert_not_called()
+
+

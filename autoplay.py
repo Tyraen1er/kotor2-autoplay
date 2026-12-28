@@ -173,6 +173,7 @@ _RUN_FAILURE_STATUSES = {
     "BLOCKED",
     "STUCK_FINAL",
     "ESCALATE_USER",
+    "GAME_NOT_RUNNING",
 }
 
 
@@ -231,15 +232,118 @@ def _rearm_live_session_under_lock(allow_local_driver: bool) -> tuple[bool, str]
     return True, "ok"
 
 
+def _check_game_window_running(allow_local_driver: bool) -> tuple[bool, str]:
+    """Verifie que la fenetre swkotor2.exe est ouverte avant de demarrer la boucle de jeu live."""
+    try:
+        import requests
+
+        r = requests.get(f"{DRIVER_URL.rstrip('/')}/status", timeout=2.0)
+        if r.status_code == 200:
+            body = r.json()
+            if isinstance(body, dict) and body.get("window"):
+                return True, "ok"
+            return (
+                False,
+                "Fenetre KotOR 2 introuvable : lancez le jeu et chargez une partie avant 'autoplay.py run' (ou utilisez 'autoplay.py new-game').",
+            )
+    except Exception as exc:
+        if not allow_local_driver:
+            return False, f"Impossible de verifier la fenetre KotOR 2 via {DRIVER_URL}/status : {exc}"
+    if allow_local_driver:
+        try:
+            import driver.kotor2_driver as drv
+
+            if drv.find_kotor2_window() is not None:
+                return True, "ok"
+            return (
+                False,
+                "Fenetre KotOR 2 introuvable en mode local : lancez le jeu avant 'autoplay.py run'.",
+            )
+        except Exception as exc:
+            return False, str(exc)
+    return False, "Fenetre KotOR 2 introuvable."
+
+
+def _ensure_game_running_for_continue(allow_local_driver: bool) -> tuple[bool, str]:
+    """Lance KotOR 2, passe les intros et charge la 1re sauvegarde si le jeu est ferme (--auto-launch)."""
+    ok_win, err_win = _check_game_window_running(allow_local_driver)
+    if ok_win:
+        return True, "already_running"
+
+    import time
+    import driver.kotor2_driver as drv
+
+    remote_url = drv.resolve_remote_url("local" if allow_local_driver else "auto", require_server=not allow_local_driver)
+    if STOP_REQUEST_PATH.is_file():
+        return False, "STOPPED_BY_USER"
+
+    print("[CONTINUE] KotOR 2 ferme : lancement automatique via Steam / pilote...", flush=True)
+    if remote_url:
+        import requests
+
+        r = requests.post(f"{remote_url.rstrip('/')}/launch", json={"timeout": 60.0, "min_width": 800}, timeout=70)
+        if r.status_code == 423:
+            return False, "STOPPED_BY_USER"
+        r.raise_for_status()
+    else:
+        os.startfile("steam://rungameid/208580")  # type: ignore[attr-defined]
+
+    if not drv.interruptible_sleep(2.5):
+        return False, "STOPPED_BY_USER"
+
+    print("[CONTINUE] Attente du menu principal (passage des intros)...", flush=True)
+    deadline = time.monotonic() + 45.0
+    reached_menu = False
+    while time.monotonic() < deadline and not STOP_REQUEST_PATH.is_file():
+        try:
+            gs = drv.read_game_state()
+            if gs.get("fresh") is True and gs.get("ingame") is True and gs.get("leader_valid") is True:
+                return True, "already_in_game"
+            img_wait = drv.do_capture(grid=False, focus=True, remote_url=remote_url)
+            if drv.is_main_menu_image(img_wait):
+                reached_menu = True
+                if not drv.interruptible_sleep(3.0):
+                    return False, "STOPPED_BY_USER"
+                break
+            drv.do_press("enter", hold=0.08, remote_url=remote_url)
+        except Exception as exc:
+            if STOP_REQUEST_PATH.is_file() or exc.__class__.__name__ == "StoppedByUser":
+                return False, "STOPPED_BY_USER"
+        if not drv.interruptible_sleep(1.2):
+            return False, "STOPPED_BY_USER"
+
+    if STOP_REQUEST_PATH.is_file():
+        return False, "STOPPED_BY_USER"
+    if not reached_menu:
+        return False, f"Menu principal KotOR 2 non atteint apres lancement ({err_win})."
+
+    print("[CONTINUE] Menu principal detecte : chargement de la derniere sauvegarde (load_first_save)...", flush=True)
+    load_res = drv.run_ui_macro("load_first_save", args={"from_ingame": False}, remote_url=remote_url)
+    if isinstance(load_res, dict) and load_res.get("stopped"):
+        return False, "STOPPED_BY_USER"
+    if isinstance(load_res, dict) and load_res.get("ok"):
+        return True, "loaded_first_save"
+    return False, f"Echec du chargement automatique de la sauvegarde : {load_res}"
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ensure_runtime_dirs()
     # Un --dry-run ne doit jamais effacer un vrai signal d'arret F12 ni toucher au serveur :8081 !
     if not args.dry_run:
+        allow_local = bool(getattr(args, "allow_local_driver", False))
         with SingleAgentLock(agent_name="Organisateur:rearm"):
-            ok_rearm, err_rearm = _rearm_live_session_under_lock(bool(getattr(args, "allow_local_driver", False)))
+            ok_rearm, err_rearm = _rearm_live_session_under_lock(allow_local)
         if not ok_rearm:
             print(json.dumps({"ok": False, "status": "DRIVER_UNAVAILABLE", "error": err_rearm}, indent=2, ensure_ascii=False))
             return 2
+        if getattr(args, "auto_launch", False):
+            ok_win, err_win = _ensure_game_running_for_continue(allow_local)
+        else:
+            ok_win, err_win = _check_game_window_running(allow_local)
+        if not ok_win:
+            status_out = "STOPPED_BY_USER" if err_win == "STOPPED_BY_USER" else "GAME_NOT_RUNNING"
+            print(json.dumps({"ok": False, "status": status_out, "error": err_win}, indent=2, ensure_ascii=False))
+            return 0 if status_out == "STOPPED_BY_USER" else 4
 
     orch = SequentialRelayOrchestrator(
         backend_mode=args.backend,
@@ -362,6 +466,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-local-driver",
         action="store_true",
         help="Autorise explicitement le mode pilote local sans serveur :8081 (sans surveillance F12).",
+    )
+    p_run.add_argument(
+        "--auto-launch",
+        action="store_true",
+        help="Si KotOR 2 est ferme, lance le jeu via Steam, passe les intros et charge la 1re sauvegarde.",
     )
     p_run.set_defaults(func=cmd_run)
 

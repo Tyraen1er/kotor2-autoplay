@@ -722,6 +722,8 @@ def run_player_turn(
     pending_feedback_chunks: list[str] = []
     llm_error_count = 0
     action_error_count = 0
+    missing_window_streak = 0
+    obs_failed_steps = 0
     unknown_screen_escalations = 0
     chargen_attempted = False
     dialogue_attempted = False
@@ -1018,13 +1020,49 @@ def run_player_turn(
             feedback_diff = "\n".join(pending_feedback_chunks)
             pending_combat_chunks.clear()
             pending_feedback_chunks.clear()
+            capture_missing_win = False
+            capture_err_msg = ""
             try:
                 img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
                 if prev_img is not None:
                     screen_diff_pct = driver_mod.compute_screen_diff_pct(prev_img, img, center_only=True)
                 prev_img = img
-            except Exception:
+            except Exception as cap_exc:
                 img = None
+                capture_err_msg = str(cap_exc)
+                http_code = getattr(getattr(cap_exc, "response", None), "status_code", None)
+                if http_code == 404 or "404" in capture_err_msg or "introuvable" in capture_err_msg.lower():
+                    capture_missing_win = True
+            if capture_missing_win and not last_gs.get("fresh"):
+                missing_window_streak += 1
+                obs_failed_steps += 1
+                _emit_event(
+                    {
+                        "hop": next_seq,
+                        "type": "game_window_missing",
+                        "step": step_idx,
+                        "streak": missing_window_streak,
+                        "error": capture_err_msg,
+                    },
+                )
+                if missing_window_streak >= 2:
+                    return HandoffReport(
+                        session_id=session_id,
+                        seq=next_seq,
+                        from_nest="Joueur",
+                        to_nest="Organisateur",
+                        status="GAME_NOT_RUNNING",
+                        reason="Fenêtre KotOR 2 introuvable (jeu fermé ou crashé).",
+                        summary_md=f"Arrêt propre : fenêtre KotOR 2 introuvable à {missing_window_streak} observations consécutives ({capture_err_msg}).",
+                        game_state=last_gs,
+                    )
+                if hasattr(driver_mod, "interruptible_sleep"):
+                    if not driver_mod.interruptible_sleep(1.5):
+                        return _stopped_report(step_idx)
+                else:
+                    time.sleep(1.5)
+                continue
+            missing_window_streak = 0
             last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
         else:
             last_gs = {"available": True, "fresh": True, "module": "dry_run", "paused": True, "combat": False}
@@ -1499,6 +1537,7 @@ def run_player_turn(
                 if (STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser"
                         or getattr(getattr(exc, "response", None), "status_code", None) == 423):
                     return _stopped_report(step_idx)
+                obs_failed_steps += 1
                 _emit_event({"hop": next_seq, "type": "stale_decision_discarded", "step": step_idx,
                              "changed": ["observation_failed"], "error": str(exc)})
                 continue
@@ -1889,7 +1928,7 @@ def run_player_turn(
             _report_directive_outcome(False, note="echec d'action sous directive")
 
     # En mode campagne continue sans anomalie : passage de tranche direct Joueur -> Joueur
-    if continuous and action_error_count == 0 and llm_error_count == 0:
+    if continuous and action_error_count == 0 and llm_error_count == 0 and obs_failed_steps < eff_max_steps:
         return HandoffReport(
             session_id=session_id,
             seq=next_seq,
