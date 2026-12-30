@@ -33,3 +33,9 @@ Les sous-modules `_win32_input`, `_vision_ui`, `_telemetry` et `_macros_nav` res
    - Notifications HUD et popups didacticielles centrées en jeu : leur bouton unique `[ OK ]` (bordure blanche ou cyan, hauteur variable `y ≈ 400` sur une notification d'1 ligne type « Nouvelle entrée dans le journal » jusqu'à `y ≈ 445..573` sur un grand tutoriel, parfois empilées) n'a pas de focus clavier en `HUD_INGAME` (`Enter` est ignoré et `Esc` ouvre *Options*) ; `macro("dismiss_popup")` localise le rectangle réel du bouton via `locate_popup_ok_1024` (en rejetant les boîtes à 2 boutons `[ OK ] / [ ANNULER ]`) et ferme jusqu'à 3 popups empilées d'affilée (repli `(500, 573)` hors capture live).
 4. **Compatibilite a chaud avec `:8081`** :
    - `run_ui_macro()` et `scan_list_titles()` composent leurs actions via `do_click`, `do_press` et `do_capture` (routes elementaires deja exposees par `:8081`), ce qui permet d'ajouter ou d'ajuster une macro sans redemarrer `kotor2_driver_server.py`.
+
+## Navigation et caméra
+
+Les cartes de schéma 2 conservent les alias d’objets et les pièces de la zone. Le pilote lit les faces praticables WOK depuis l’installation. Une surface connue qui ne fournit aucun passage donne `ROUTE_BLOCKED`. Le pilote ne coupe pas en ligne droite dans ce cas. Le graphe historique reste disponible en l’absence de surface.
+
+En v5, valider le relevé entier, le tick final et la fraîcheur avant toute commande. Un cap caméra valide est exprimé en milliradians dans le repère du monde. La pause manuelle invalide le cap. Pour un panorama, lever uniquement cette pause, vérifier les nouvelles mesures et rétablir la pause si le contrôle est toujours sûr. F12 et Pause/Attn ont priorité. Les rotations passent par les commandes A et D, sans écriture mémoire. La calibration s’effectue sur les déplacements angulaires mesurés. Vérifications hors jeu avec `python -B -m unittest tests.test_spatial tests.test_objectives`.

@@ -36,6 +36,8 @@ from core.paths import (
 from core.relay import SequentialRelayOrchestrator
 from core.specialist_runner import load_nest_tools
 
+V5_SWKOTOR2_SHA256 = "5E4ACFB97EF2F9A6BF773E8BA9746DAB318C99A72FAFAA263479BE91BCF4B34D"
+V4_SWKOTOR2_SHA256 = "8CFAD5A33707E344744D0AE305E30AF7F2F6D5580DBDEF593709E6BE519D3864"
 EXPECTED_SWKOTOR2_SHA256 = "8773379564F223F433909E5A763BE19C6AAA3E49EDFDD57ABEFD12E90FE2FE35"
 LEGACY_V2_SWKOTOR2_SHA256 = "23494378F3BC3C8B36261DD87A79F1BE54667F1805DFBB0D30750BC46F1A821E"
 
@@ -76,7 +78,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
     )
 
-    for pkg in ("requests", "mss", "win32gui", "PIL", "pyautogui", "pykotor"):
+    for pkg in ("requests", "mss", "win32gui", "PIL", "pyautogui", "pykotor", "shapely", "psutil", "playwright.sync_api"):
         try:
             importlib.import_module(pkg)
             report_check(f"Import {pkg}", True)
@@ -86,8 +88,12 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     if KOTOR2_EXE.is_file():
         actual_sha = _sha256_file(KOTOR2_EXE)
         has_ov = _has_ovpatch_section(KOTOR2_EXE)
-        sha_ok = actual_sha in (EXPECTED_SWKOTOR2_SHA256, LEGACY_V2_SWKOTOR2_SHA256) or has_ov
-        if actual_sha == EXPECTED_SWKOTOR2_SHA256:
+        sha_ok = actual_sha in (V5_SWKOTOR2_SHA256, V4_SWKOTOR2_SHA256, EXPECTED_SWKOTOR2_SHA256, LEGACY_V2_SWKOTOR2_SHA256) or has_ov
+        if actual_sha == V5_SWKOTOR2_SHA256:
+            variant = "telemetry_dev v5 + combat_log_all (cap caméra)"
+        elif actual_sha == V4_SWKOTOR2_SHA256:
+            variant = "telemetry_dev v4 + combat_log_all"
+        elif actual_sha == EXPECTED_SWKOTOR2_SHA256:
             variant = "telemetry_dev v3 match"
         elif actual_sha == LEGACY_V2_SWKOTOR2_SHA256:
             variant = "telemetry_dev v2 match"

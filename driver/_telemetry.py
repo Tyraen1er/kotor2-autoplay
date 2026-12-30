@@ -1,10 +1,11 @@
-"""Sous-module interne : journaux (combat_log, feedback_log) et télémétrie telemetry_dev v3/v4."""
+"""Sous-module interne : journaux (combat_log, feedback_log) et télémétrie telemetry_dev v3/v4/v5."""
 
 from __future__ import annotations
 
 import ctypes
 import json
 import math
+import re
 import sys
 import tempfile
 import time
@@ -166,13 +167,43 @@ def _tick_ms() -> int:
     return ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
 
 
-def _valid_v4(kv: dict[str, str]) -> bool:
-    """Contrat de telemetry_dev_v4. La dernière ligne répète le tick d'ouverture."""
-    if (kv.get("telemetry_version") != "4" or next(reversed(kv)) != "snapshot_tick"
+def _camera_heading(kv):
+    """No synthetic camera angles from the leader or from stale menu data."""
+    if (kv.get("telemetry_version") != "5" or kv.get("camera_valid") != "1"
+            or kv.get("ingame") != "1" or kv.get("pause_mask") != "0" or kv.get("paused") != "0"
+            or kv.get("hud_visible") != "1" or kv.get("leader_valid") != "1"
+            or kv.get("dlg_active") != "0" or kv.get("combat") != "0"
+            or kv.get("camera_mode", "exploration") != "exploration"):
+        return None
+    try:
+        mr = int(kv["camera_yaw_mrad"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not -3142 <= mr <= 3142:
+        return None
+    return round((math.degrees(mr / 1000.) + 180.) % 360. - 180., 1)
+
+
+def _valid_snapshot(kv: dict[str, str]) -> bool:
+    """Contrat de telemetry_dev v4 et v5. La dernière ligne répète le tick d'ouverture."""
+    version = kv.get("telemetry_version")
+    if (version not in ("4", "5") or next(reversed(kv)) != "snapshot_tick"
             or kv.get("snapshot_tick") != kv.get("tick")):
         return False
+    if version == "5":
+        valid = kv.get("camera_valid")
+        if valid == "1":
+            yaw = kv.get("camera_yaw_mrad", "")
+            if (not re.fullmatch(r"-?[0-9]{1,4}", yaw) or abs(int(yaw)) > 3142
+                    or kv["ingame"] != "1" or kv["leader_valid"] != "1"
+                    or kv.get("pause_mask") != "0" or kv.get("dlg_active") != "0"):
+                return False
+        elif valid != "0" or "camera_yaw_mrad" in kv:
+            return False
+    elif "camera_valid" in kv or "camera_yaw_mrad" in kv:
+        return False
     if kv["ingame"] == "0":
-        return len(kv) == 6
+        return len(kv) == (7 if version == "5" else 6)
     samples = kv.get("unpaused_samples", "")
     if not samples.isdecimal() or len(samples) > 10 or int(samples) > 0xFFFFFFFF:
         return False
@@ -209,13 +240,14 @@ def _snapshot_fields(raw: bytes) -> dict[str, str]:
         return {}
     if any(kv.get(k) not in ("0", "1") for k in ("ingame", "leader_valid", "target_valid")):
         return {}
-    v4 = any(key in kv for key in ("telemetry_version", "snapshot_tick", "unpaused_samples", "dlg_kind"))
-    if v4 and not _valid_v4(kv):
+    versioned = any(key in kv for key in ("telemetry_version", "snapshot_tick", "unpaused_samples",
+                                           "dlg_kind", "camera_valid", "camera_yaw_mrad"))
+    if versioned and not _valid_snapshot(kv):
         return {}
     if kv["ingame"] == "0":
         if kv["leader_valid"] != "0" or kv["target_valid"] != "0":
             return {}
-        return kv if len(kv) == 4 or v4 else {}
+        return kv if len(kv) == 4 or versioned else {}
     if any(kv.get(k) not in ("0", "1") for k in ("paused", "solo", "hud_visible", "combat")):
         return {}
     expected = {
@@ -272,7 +304,7 @@ def read_menu_state(max_age_s: float = MENU_MAX_AGE_S) -> dict[str, Any]:
 def read_game_state(max_age_s: float = 3.0) -> dict[str, Any]:
     """Le menu v4 est indépendant, y compris avant le premier relevé du HUD."""
     state = _read_hud_state(max_age_s)
-    if not state.get("raw") or state.get("telemetry_version") == "4":
+    if not state.get("raw") or state.get("telemetry_version") in ("4", "5"):
         state.update(read_menu_state(max_age_s))
     return state
 
@@ -421,7 +453,7 @@ def _read_hud_state(max_age_s: float) -> dict[str, Any]:
         "module": kv.get("module", ""),
         "screen": screen,
         "telemetry_version": kv.get("telemetry_version"),
-        "unpaused_samples": int(kv["unpaused_samples"]) if kv.get("telemetry_version") == "4" and ingame else None,
+        "unpaused_samples": int(kv["unpaused_samples"]) if kv.get("telemetry_version") in ("4", "5") and ingame else None,
         "dlg_kind": {"1": "dialogue", "2": "terminal"}.get(kv.get("dlg_kind")) if dlg_active else None,
         "target_id": (kv.get("target_id", "")[:64] or None) if target_valid else None,
         "quest_revision": kv.get("quest_revision", "")[:48],
@@ -440,6 +472,7 @@ def _read_hud_state(max_age_s: float) -> dict[str, Any]:
         "ox": ox,
         "oy": oy,
         "yaw_deg": yaw_deg,
+        "camera_yaw_deg": _camera_heading(kv) if age_s <= min(max_age_s, .8) else None,
         "hp": hp,
         "max_hp": max_hp,
         "fp": fp,

@@ -375,6 +375,23 @@ def cmd_log(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_camera(args: argparse.Namespace) -> int:
+    from driver.camera import Camera
+    camera = Camera(_SELF_MOD, resolve_remote_url(args.remote))
+    try:
+        if args.panorama:
+            result = camera.panorama(Path(args.panorama))
+        elif args.heading is not None:
+            result = camera.face(args.heading)
+        else:
+            result = camera.rotate(args.steps)
+        print(json.dumps({"ok": True, "yaw_deg": result, "trace": camera.log}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc), "trace": camera.log}))
+        return 1
+
+
 def cmd_navigate(args: argparse.Namespace) -> int:
     url = resolve_remote_url(args.remote)
     res = navigate_to(
@@ -433,6 +450,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="URL du serveur bureau (défaut: auto -> 127.0.0.1:8081 si actif, ou 'none')",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    camera = sub.add_parser("camera", help="Rotation contrôlée ou panorama, HUD en exploration v5")
+    command = camera.add_mutually_exclusive_group(required=True)
+    command.add_argument("--steps", type=int, choices=range(-8, 9), help="Nombre signé de pas de 45 degrés")
+    command.add_argument("--heading", type=float, help="Cap absolu en degrés dans le repère du monde")
+    command.add_argument("--panorama", type=Path, help="Sortie PNG de la planche de huit vues")
+    camera.set_defaults(func=cmd_camera)
 
     sp_h = sub.add_parser("health", help="Vérifie l'état du serveur bureau 127.0.0.1:8081 + télémétrie")
     sp_h.set_defaults(func=cmd_health)

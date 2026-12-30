@@ -66,6 +66,24 @@ Sur le HUD, `pause_mask=2` correspond à la pause joueur. Le pilote la rétablit
 
 Le mode `TERMINAL` reconnaît les deux panneaux de la console même lorsque le HUD cesse de publier des relevés. Le Joueur relit les options après chaque réponse. La macro `dismiss_popup` exige un bouton OK détecté.
 
+## Navigation et panorama à 360°
+
+Le pilote charge les surfaces praticables WOK des pièces du module avec PyKotor et Shapely 2. Il vérifie chaque segment, privilégie une marge de 52 cm et essaie ensuite 32 puis 16 cm. Le calcul est plan et statique. Des étages superposés, des portes et des acteurs peuvent encore exiger un détour. Les cartes anciennes sont régénérées. Les identifiants des objets sauvegardés et des modèles d’origine restent utilisables lorsque la correspondance est unique.
+
+La variante D20 `combat_log_all` + `telemetry_dev_v5` (commit `14fc5c0`) fournit le cap de la caméra en exploration. La v4 garde la navigation par orientation du leader. Installer Shapely 2 dans l’environnement Python du lanceur et vérifier les dépendances avec `python -B autoplay.py doctor`. Le patch v5 ne crée aucun raccourci clavier. Le pilote règle la durée des touches A et D et contrôle l’angle obtenu à partir des mesures du moteur.
+
+Commandes de diagnostic à utiliser hors campagne, avec la fenêtre du jeu au premier plan sur le HUD d’exploration v5.
+
+```powershell
+python -B driver/kotor2_driver.py camera --steps -1
+python -B driver/kotor2_driver.py camera --heading 90
+python -B driver/kotor2_driver.py camera --panorama logs/panorama.png
+```
+
+Un pas positif vise 45° vers la gauche. Le panorama vise huit caps espacés de 45° avec une tolérance de 4° et revient au cap initial si le contrôle est conservé. Le jeu avance durant la prise de vues. Le pilote peut lever puis rétablir la pause manuelle. Une interruption, un changement de scène, une perte de focus ou un cap invalide interrompent le balayage.
+
+En campagne, chaque trajet produit un événement `navigation_trace` dans le fichier de session `player_actions.jsonl`. Il conserve les itinéraires et les mesures après les frappes. Un délai dépassé ou une dérive peut déclencher une planche `shots/panorama_*.png` si la caméra a fourni des mesures valides. Une seule image est alors transmise à Navigation via le Résolveur. Si la prise de vues échoue, l’événement `panorama_error` en indique la raison et la capture simple reste disponible.
+
 ## Disposition Windows et suivi des nids
 
 Les choix 1 et 2 de `launch_all.bat` replacent les trois terminaux sur l’écran du jeu et ouvrent le suivi sur l’autre écran. Le jeu et Trieste gardent leurs propres fenêtres. Les choix 3 et 4 restent indépendants. Pour ajuster la disposition, modifier `config/window_layout.json`. Chaque rectangle donne la position horizontale, la position verticale, la largeur et la hauteur en pixels physiques par rapport à la zone de travail de référence. Le lanceur reconnaît les fenêtres par leur titre exact et ignore les doublons. Il faut trois fenêtres de terminal distinctes.

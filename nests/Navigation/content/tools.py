@@ -74,6 +74,7 @@ def _summarize_amap(
             {
                 "kind": p.get("kind", "poi"),
                 "tag": p.get("tag", ""),
+                **{k: p[k] for k in ("template", "conversation") if p.get(k)},
                 "poi_key": p.get("poi_key", ""),
                 "name": p.get("name", ""),
                 "sector": p.get("sector", ""),
@@ -173,7 +174,8 @@ def plan_route(
         amap: drv_sm.AreaSectorMap | None = None
         if path.is_file():
             loaded = drv_sm.AreaSectorMap.load(path)
-            if not mod_hint or loaded.module.lower() == mod_hint:
+            if (not mod_hint or loaded.module.lower() == mod_hint) and (
+                    map_path or not mod_hint or loaded.data.get("map_schema") == 2):
                 amap = loaded
 
         if amap is None:
@@ -224,7 +226,8 @@ def plan_route(
         return {
             "ok": True,
             "module": amap.module,
-            "planner": "driver.sector_map",
+            "planner": amap.planner,
+            "clearance_m": amap.margin,
             "start": [round(sx, 2), round(sy, 2)],
             "start_sector": amap.world_to_sector(sx, sy),
             "goal": goal,
@@ -290,21 +293,21 @@ def diagnose_movement_block(
                     break
 
     if total_path < 0.6 and net_disp < 0.5:
-        if not solo_mode:
-            diagnosis = "CONFIRMED_COMPANION_BLOCK" if nearby_companion else "LIKELY_COMPANION_BLOCK"
+        if nearby_companion:
+            diagnosis = "CONFIRMED_COMPANION_BLOCK"
             recs = ["toggle_solo", "strafe_left_or_right", "replan_route"]
         else:
             diagnosis = "SPATIAL_STAGNATION"
             recs = ["step_back", "strafe_left_or_right", "inspect_locked_doors"]
     elif total_path >= 1.2 and (net_disp / max(total_path, 1e-6) < 0.35 or reversals >= 2) and osc_radius <= 2.5:
-        if not solo_mode:
-            diagnosis = "CONFIRMED_COMPANION_BLOCK" if nearby_companion else "LIKELY_COMPANION_BLOCK"
+        if nearby_companion:
+            diagnosis = "CONFIRMED_COMPANION_BLOCK"
             recs = ["toggle_solo", "break_oscillation_with_lateral_step", "replan_route"]
         else:
             diagnosis = "OSCILLATION"
             recs = ["break_oscillation_with_lateral_step", "replan_route"]
-    elif net_disp < 0.8 and not solo_mode:
-        diagnosis = "CONFIRMED_COMPANION_BLOCK" if nearby_companion else "LIKELY_COMPANION_BLOCK"
+    elif net_disp < 0.8 and nearby_companion:
+        diagnosis = "CONFIRMED_COMPANION_BLOCK"
         recs = ["toggle_solo", "replan_route"]
     else:
         diagnosis = "FREE_MOVEMENT"

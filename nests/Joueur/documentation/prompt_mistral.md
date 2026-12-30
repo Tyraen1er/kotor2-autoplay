@@ -48,6 +48,7 @@ Actions autorisées :
 - `click` : `{"x": 512, "y": 384, "button": "left", "double": false}` (repère fenêtre 1024x768, coordonnées directes sur la capture PNG).
 - `step` : `{"duration": 2.5}`
 - `wait` : `{"seconds": 2.0}`
+- `rotate_camera` accepte `{"steps":1}` sur le HUD v5. Un pas vaut 45° vers la gauche, -1 vers la droite. Le pilote gère la pause et le panorama.
 - `navigate` : `{"target": "J5|etabli|ennemi|porte|terminal", "max_seconds": 18.0}`
 - `advance_scan` : `{"seconds": 5.0, "interact": false}`
 - `combat_rounds` : `{"rounds": 3, "key": "1", "step_duration": 4.2}`

@@ -273,6 +273,8 @@ def _motion_state(
     issue = control_issue(gs, module)
     if issue:
         raise _StopMotion(issue)
+    if gs.get("dlg_active") or (gs.get("menu") or {}).get("screen_id") not in (None, "none", "hud", "unknown"):
+        raise _StopMotion("HUD_HIDDEN")
     combat_stop = False
     if stop_on_combat:
         if ignore_existing_combat:
@@ -295,6 +297,7 @@ def _motion_key(
     remote_url: str | None,
     stop_on_combat: bool = True,
     ignore_existing_combat: bool = False,
+    on_sample=None,
 ) -> dict[str, Any]:
     drv = _facade()
     _motion_state(module, stop_on_combat, ignore_existing_combat=ignore_existing_combat)
@@ -306,6 +309,8 @@ def _motion_key(
             raise _StopMotion("STOPPED_BY_USER")
         gs = _motion_state(module, stop_on_combat, ignore_existing_combat=ignore_existing_combat)
         if 0 < (gs["tick"] - tick) % (2**32) < 2**31:
+            if on_sample:
+                on_sample(gs, key, hold)
             return gs
     raise _StopMotion("TELEMETRY_STALLED")
 
@@ -454,7 +459,10 @@ def navigate_to(
     drv = _facade()
     sm = drv.sector_map
     resolved_map_path = Path(map_path) if map_path is not None else sm.get_default_map_json()
-    amap = sm.AreaSectorMap.load(resolved_map_path) if resolved_map_path.exists() else None
+    try:
+        amap = sm.AreaSectorMap.load(resolved_map_path) if resolved_map_path.exists() else None
+    except (OSError, ValueError):
+        amap = None
     drv.mark_all_logs()
     t0 = time.monotonic()
     wp_idx = bounces = 0
@@ -462,6 +470,30 @@ def navigate_to(
     error_msg = ""
     goal: dict[str, Any] = {}
     waypoints: list[tuple[float, float]] = []
+    surface = None
+    trace, routes = [], []
+    replans = 0
+
+    def sample(state, key, hold=0.):
+        if len(trace) < 160:
+            trace.append(dict(key=key, hold=round(hold, 3), waypoint=wp_idx,
+                              elapsed=round(time.monotonic() - t0, 3),
+                              **{k: state.get(k) for k in ("tick", "x", "y", "yaw_deg", "camera_yaw_deg")}))
+
+    def plan(pos):
+        nonlocal error_msg
+        from driver.walkmesh import RouteBlocked
+        try:
+            path = amap.plan_path(pos, (goal["x"], goal["y"]), stop_dist=stop_dist)
+        except RouteBlocked as exc:
+            error_msg = str(exc)
+            raise _StopMotion("ROUTE_BLOCKED") from exc
+        except Exception as exc:
+            error_msg = f"{type(exc).__name__}: {exc}"
+            raise _StopMotion("ROUTE_ERROR") from exc
+        routes.append([[round(x, 3), round(y, 3)] for x, y in path])
+        return path
+
     auto_solo_toggled = False
     unpaused_by_us = False
     csize = _resolve_client_size(remote_url=remote_url)
@@ -479,11 +511,12 @@ def navigate_to(
     try:
         gs_probe = drv.read_game_state()
         live_mod = str(gs_probe.get("module") or "").strip().lower()
-        if live_mod and live_mod != "dry_run" and (amap is None or amap.module.lower() != live_mod):
+        outdated = amap and not map_path and amap.data.get("source") and amap.data.get("map_schema") != 2
+        if live_mod and live_mod != "dry_run" and (amap is None or amap.module.lower() != live_mod or outdated):
             try:
                 amap = sm.extract_from_installation(live_mod, save_path="auto", map_out=resolved_map_path)
             except Exception:
-                if amap is not None and amap.module.lower() != live_mod:
+                if amap is not None and (amap.module.lower() != live_mod or outdated):
                     amap = None
         ignore_existing = bool(
             stop_on_combat and gs_probe.get("combat") and not gs_probe.get("target_valid")
@@ -500,8 +533,9 @@ def navigate_to(
             backend=backend,
             remote_url=remote_url,
             stop_on_combat=stop_on_combat,
-            ignore_existing_combat=ignore_existing,
+            ignore_existing_combat=ignore_existing, on_sample=sample,
         )
+        sample(gs, "start")
         start_xy = (gs["x"], gs["y"])
         if amap:
             try:
@@ -509,43 +543,74 @@ def navigate_to(
             except ValueError as exc:
                 error_msg = str(exc)
                 raise _StopMotion("TARGET_NOT_FOUND") from exc
-            waypoints = amap.plan_path(start_xy, (goal["x"], goal["y"]))
+            waypoints = plan(start_xy)
+            surface = amap.surface
         elif x is not None and y is not None:
             goal = {"label": f"({x:.1f}, {y:.1f})", "kind": "coords", "x": x, "y": y}
         else:
             raise _StopMotion("MAP_MISSING")
         gx, gy = goal["x"], goal["y"]
-        if not waypoints or waypoints[-1] != (gx, gy):
+        if not waypoints or (not surface and waypoints[-1] != (gx, gy)):
             waypoints.append((gx, gy))
 
         turn_sign = 1.0
         turn_rate = 2.6
-        calibrated = False
-        if math.hypot(gx - gs["x"], gy - gs["y"]) > stop_dist:
+        def arrived(pos):
+            return math.dist(pos, (gx, gy)) <= stop_dist and (
+                surface is None or surface.approach_ok(pos, (gx, gy)))
+
+        if not arrived(start_xy):
             gs = drv._set_pause(gs, False, backend, remote_url)
             unpaused_by_us = True
         while time.monotonic() - t0 < max_seconds:
             if is_stop_requested():
                 raise _StopMotion("STOPPED_BY_USER")
             px, py = gs["x"], gs["y"]
-            if math.hypot(gx - px, gy - py) <= stop_dist:
+            if arrived((px, py)):
                 stop_reason = "ARRIVED"
                 if goal["kind"] in ("workbench", "terminal", "door", "container") and not gs["paused"]:
                     _motion_key("e", 0.07, **motion)
                 break
             wx, wy = waypoints[wp_idx]
             dist = math.hypot(wx - px, wy - py)
-            if wp_idx < len(waypoints) - 1 and dist <= max(1.0, stop_dist * 0.7):
+            if surface:
+                # A waypoint near a bend is never skipped through a wall.
+                pos = (px, py)
+                if (wp_idx + 1 < len(waypoints) and dist < 1.25
+                        and surface.visible(pos, waypoints[wp_idx + 1], .16)):
+                    wp_idx += 1
+                    continue
+                if not surface.visible(pos, (wx, wy)) or dist < .12:
+                    if replans >= 3:
+                        raise _StopMotion("ROUTE_DRIFT")
+                    replans += 1
+                    waypoints = plan(pos)
+                    wp_idx = 0
+                    continue
+            elif wp_idx < len(waypoints) - 1 and dist <= max(1.0, stop_dist * 0.7):
                 wp_idx += 1
                 continue
-            if gs.get("yaw_deg") is None:
+            if gs.get("telemetry_version") == "5" and gs.get("camera_yaw_deg") is None:
+                raise _StopMotion("CAMERA_LOST")
+            if gs.get("yaw_deg") is None and gs.get("camera_yaw_deg") is None:
                 raise _StopMotion("NO_HEADING")
-            yaw = math.radians(gs["yaw_deg"])
+            # With verified camera telemetry W follows the view. On v4 keep the
+            # leader estimate and calibrate only after a measurable forward step.
+            camera = gs.get("camera_yaw_deg")
+            yaw = math.radians(camera if camera is not None else gs["yaw_deg"])
             err = _angle_diff_rad(math.atan2(wy - py, wx - px), yaw)
-            if abs(err) > math.radians(22):
+            if abs(err) > math.radians(12 if surface else 22):
                 key = "a" if err * turn_sign > 0 else "d"
                 hold = min(0.65, max(0.07, abs(err) / turn_rate))
                 gs = _motion_key(key, hold, **motion)
+                if camera is not None:
+                    if gs.get("camera_yaw_deg") is None:
+                        raise _StopMotion("CAMERA_LOST")
+                    delta = _angle_diff_rad(math.radians(gs["camera_yaw_deg"]), yaw)
+                    if abs(delta) >= math.radians(4):
+                        turn_sign = 1.0 if (key == "a") == (delta > 0) else -1.0
+                        turn_rate = .55 * turn_rate + .45 * min(5.5, max(1., abs(delta) / hold))
+                    continue
                 prev_px, prev_py = gs["x"], gs["y"]
                 # Si la cible est derriere (>95 deg), mini impulsion 'w' pour aligner le cap sans foncer dans un mur
                 if abs(err) > math.radians(95):
@@ -554,16 +619,18 @@ def navigate_to(
                     w_hold = 0.14
                 else:
                     w_hold = min(0.28, max(0.16, dist / 6.0))
+                if surface:
+                    w_hold = min(w_hold, max(.065, min(.15, dist / 8.0)))
                 gs = _motion_key("w", w_hold, **motion)
                 moved = math.hypot(gs["x"] - prev_px, gs["y"] - prev_py)
-                # Ne calibrer turn_sign/turn_rate que sur deplacement libre (jamais contre un mur !)
-                if not calibrated and hold >= 0.10 and moved >= 0.14 and gs.get("yaw_deg") is not None:
+                # La vitesse dépend de la durée (accélération clavier). Apprendre à chaque
+                # déplacement libre, sans figer le taux à celui d'une première impulsion courte.
+                if hold >= 0.10 and moved >= 0.14 and gs.get("yaw_deg") is not None:
                     delta = _angle_diff_rad(math.radians(gs["yaw_deg"]), yaw)
                     if abs(delta) > math.radians(6):
-                        turn_rate = min(5.5, max(1.0, abs(delta) / hold))
+                        turn_rate = .55 * turn_rate + .45 * min(5.5, max(1., abs(delta) / hold))
                         turn_sign = 1.0 if (key == "a") == (delta > 0) else -1.0
-                        calibrated = True
-                if w_hold >= 0.14 and moved < 0.14:
+                if w_hold >= 0.10 and moved < 0.14:
                     bounces += 1
                     if bounces >= 2 and not auto_solo_toggled and _is_companion_blocking_ahead(gs):
                         _toggle_solo_click()
@@ -572,10 +639,10 @@ def navigate_to(
                         p["kind"] == "door" and not p.get("locked")
                         and math.hypot(p["x"] - prev_px, p["y"] - prev_py) < 2.5 for p in amap.pois
                     )
-                    gs = _bounce(bounces, bool(near_door), **motion)
+                    gs = _bounce(bounces, bool(near_door) and surface is None, **motion)
                 continue
 
-            hold = min(0.45, max(0.1, dist / 5.5))
+            hold = min(.30, max(.065, dist / 7.5)) if surface else min(.45, max(.1, dist / 5.5))
             gs = _motion_key("w", hold, **motion)
             if math.hypot(gs["x"] - px, gs["y"] - py) < 0.14:
                 bounces += 1
@@ -586,7 +653,7 @@ def navigate_to(
                     p["kind"] == "door" and not p.get("locked")
                     and math.hypot(p["x"] - px, p["y"] - py) < 2.5 for p in amap.pois
                 )
-                gs = _bounce(bounces, bool(near_door), **motion)
+                gs = _bounce(bounces, bool(near_door) and surface is None, **motion)
     except StoppedByUser:
         stop_reason = "STOPPED_BY_USER"
     except _StopMotion as stop:
@@ -602,6 +669,7 @@ def navigate_to(
 
     gs_end = drv.read_game_state()
     diffs = drv.diff_all_logs()
+    sample(gs_end, "end")
     end_xy = [gs_end.get("x"), gs_end.get("y")]
     end_sec = None
     if amap and not control_issue(gs_end, amap.module) and None not in end_xy:
@@ -616,6 +684,11 @@ def navigate_to(
         "poi_key": str(goal.get("poi_key") or ""),
         "substituted": bool(goal.get("substituted", False)),
         "ambiguous_candidates": list(goal.get("ambiguous_candidates") or []),
+        "planner": getattr(amap, "planner", "direct"),
+        "clearance_m": getattr(amap, "margin", None),
+        "routes": routes,
+        "trace": trace,
+        "replans": replans,
         "waypoints_count": len(waypoints),
         "waypoint_reached_idx": wp_idx,
         "wall_bounces": bounces,

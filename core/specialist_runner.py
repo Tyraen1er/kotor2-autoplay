@@ -134,6 +134,8 @@ def _enrich_tool_args(fn: Callable[..., Any], args: dict[str, Any], input_report
         enriched["party_members"] = list(gs["party_members"])
     if "session_id" in params and not enriched.get("session_id") and session_id:
         enriched["session_id"] = session_id
+    if "positions_xy" in params and input_report.data.get("navigation", {}).get("positions_xy"):
+        enriched["positions_xy"] = input_report.data["navigation"]["positions_xy"]
     return enriched
 
 
@@ -177,6 +179,8 @@ def run_specialist_turn(
             f"Question du Resolveur : {expertise.short(input_report.question, 420)}",
             f"Faits utiles : {expertise.compact(expertise.facts(nest_name, input_report.game_state), 1800)}",
             "",
+            ("Trace de navigation " + expertise.compact(input_report.data["navigation"], 950))
+            if nest_name == "Navigation" and input_report.data.get("navigation") else "",
             "Outils disponibles :",
             tool_catalog,
             "",

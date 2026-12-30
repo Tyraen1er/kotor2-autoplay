@@ -7,7 +7,8 @@ from core.paths import NESTS_DIR, SPECIALIST_NESTS
 
 CONSULTABLE = (*SPECIALIST_NESTS, "Sondeur")
 FIELDS = {
-    "Navigation": ("x", "y", "solo", "party_count", "target_name", "target_x", "target_y"),
+    "Navigation": ("x", "y", "yaw_deg", "camera_yaw_deg", "solo", "party_count", "target_name",
+                   "target_x", "target_y", "party_members"),
     "Enigmes": ("target_name", "dlg_text", "dlg_replies"),
     "Dialogues-Quetes": ("dlg_speaker", "dlg_text", "dlg_replies", "quest_revision"),
     "Regles-Jeu": ("combat", "hp", "max_hp", "fp", "max_fp", "target_name", "target_hp"),
@@ -75,7 +76,9 @@ def consultation(origin, name, question, session_id, seq, *, visual=False, redir
         game_state=origin.game_state if name == "Sondeur" else facts(name, origin.game_state),
         screenshot_path=origin.screenshot_path if visual else "",
         summary_md=short(question, 420),
-        data={"ui_mode": origin.data.get("ui_mode", ""), "needs_image": visual, "redirected_by": redirected_by},
+        data={"ui_mode": origin.data.get("ui_mode", ""), "needs_image": visual, "redirected_by": redirected_by,
+              **({"navigation": origin.data["navigation"]}
+                 if name == "Navigation" and origin.data.get("navigation") else {})},
     )
 
 

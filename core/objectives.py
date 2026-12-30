@@ -172,13 +172,21 @@ def exact_poi(obj, gs, area):
         return None
     target = obj["target"].casefold()
     matches = [p for p in area.pois if target in (
-        str(p.get("poi_key") or "").casefold(), f"{p.get('kind')}:{p.get('tag')}".casefold())]
+        str(p.get("poi_key") or "").casefold(), f"{p.get('kind')}:{p.get('tag')}".casefold(),
+        *p.get("aliases", ()), *p.get("alias_keys", ()))]
     if len(matches) != 1 or not matches[0].get("poi_key") or matches[0].get("count", 1) != 1:
         return None
     poi = matches[0]
     if not all(type(v) in (float, int) and math.isfinite(v)
                for v in (gs.get("x"), gs.get("y"), poi.get("x"), poi.get("y"))):
         return None
+    if distance(gs, poi) <= 2.2:
+        try:
+            surface = getattr(area, "surface", None)
+            if surface and not surface.approach_ok((gs["x"], gs["y"]), (poi["x"], poi["y"])):
+                return dict(poi, behind_wall=True)
+        except (ValueError, ImportError, OSError):
+            return None
     return poi
 
 
@@ -209,7 +217,7 @@ def pilot_action(obj, gs, mode, poi, tried):
             return {"intent": "Laisser agir l'interaction", "gesture": "step", "expected_result": "ui_changed",
                     "actions": [{"action": "step", "args": {"duration": 1.0}}]}
         return None
-    if distance(gs, poi) > 2.2:
+    if distance(gs, poi) > 2.2 or poi.get("behind_wall"):
         key, action, effect = "navigate", {"action": "navigate", "args": {"target": poi["poi_key"]}}, "moved"
     elif obj["kind"] == "ATTEINDRE" or poi.get("kind") not in ("terminal", "container", "door", "npc", "workbench"):
         return None
@@ -250,6 +258,6 @@ def assess(obj, baseline, gs, mode, poi, review, tried):
         if (obj["kind"] == "COMBATTRE" and (baseline.get("combat") or "combat" in tried)
                 and gs.get("combat") is False and (gs.get("hp") is None or gs["hp"] > 0)):
             return "OBJECTIVE_REACHED", "Fin du combat constatée sur le HUD"
-        if obj["kind"] == "ATTEINDRE" and poi and distance(gs, poi) <= 2.2:
+        if obj["kind"] == "ATTEINDRE" and poi and not poi.get("behind_wall") and distance(gs, poi) <= 2.2:
             return "OBJECTIVE_REACHED", f"{poi['poi_key']} à {distance(gs, poi):.2f} m"
     return None

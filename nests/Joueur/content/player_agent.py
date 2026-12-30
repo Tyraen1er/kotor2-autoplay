@@ -147,7 +147,7 @@ def _get_cached_area_map(module_name: str) -> Any | None:
             if cached is not None and cached[0] == mtime_ns:
                 return cached[1]
             loaded = sm_mod.AreaSectorMap.load(map_file)
-            if loaded.module.lower() == cur_mod:
+            if loaded.module.lower() == cur_mod and loaded.data.get("map_schema") == 2:
                 _SECTOR_MAP_CACHE[cur_mod] = (mtime_ns, loaded)
                 return loaded
         amap = sm_mod.extract_from_installation(cur_mod, save_path="auto", map_out=map_file)
@@ -198,6 +198,10 @@ def _format_state_brief(gs: dict[str, Any] | None) -> str:
         f"hud_visible={gs.get('hud_visible')}",
         f"pos=({gs.get('x')}, {gs.get('y')})",
     ]
+    if gs.get("camera_yaw_deg") is not None:
+        parts.append(f"caméra={gs['camera_yaw_deg']}°")
+    if gs.get("telemetry_version") == "5" and objectives.controlled(gs):
+        parts.append("rotate_camera(steps) disponible en exploration, +1 = 45° gauche, -1 = droite")
     if gs.get("unpaused_samples") is not None:
         parts.append(f"unpaused_samples={gs['unpaused_samples']}")
     if gs.get("_popup_ok") is not None:
@@ -504,6 +508,11 @@ def _execute_live_action(
         else:
             time.sleep(dur)
         return {"ok": True}
+    if act == "rotate_camera":
+        from driver.camera import Camera
+        camera = Camera(driver_mod, remote_url)
+        yaw = camera.rotate(args.get("steps"))
+        return {"ok": True, "camera_yaw_deg": yaw, "trace": camera.log}
     if act == "navigate":
         nav_kwargs: dict[str, Any] = {
             "target": args.get("target"),
@@ -837,6 +846,7 @@ def run_player_turn(
 
     action_history: list[dict[str, Any]] = []
     action_labels: list[str] = []
+    nav_failure = None
     pending_combat_chunks: list[str] = []
     pending_feedback_chunks: list[str] = []
     llm_error_count = 0
@@ -1991,6 +2001,10 @@ def run_player_turn(
                 continue
             act_name = str(act_item.get("action") or "").strip().lower()
             act_args = act_item.get("args") if isinstance(act_item.get("args"), dict) else {}
+            if (act_name == "navigate" and poi and not {"x", "y"}.intersection(act_args)
+                    and str(act_args.get("target", "")).casefold() == poi.get("kind")):
+                # A generic retry must keep the specific instance selected for this objective.
+                act_args = dict(act_args, target=poi["poi_key"])
             _emit_event(
                 {"hop": next_seq, "type": "action", "step": step_idx, "ui_mode": last_ui_mode, "action": act_name, "args": act_args},
             )
@@ -2191,6 +2205,25 @@ def run_player_turn(
                 world_ran = world_ran or exec_res.get("world_ran") is True
 
             outcome = _classify_action_outcome(act_name, act_args, exec_res, exc=exec_exc)
+            nav_failure = None
+            if act_name == "navigate" and isinstance(exec_res, dict) and exec_res.get("trace"):
+                samples = exec_res["trace"]
+                nav = {k: exec_res.get(k) for k in ("planner", "stop_reason", "poi_key",
+                       "wall_bounces", "replans", "waypoint_reached_idx", "clearance_m", "end_pos")}
+                nav["target"] = exec_res.get("poi_key") or act_args.get("target") or (
+                    [act_args.get("x"), act_args.get("y")])
+                _emit_event(dict(hop=next_seq, type="navigation_trace", step=step_idx,
+                                 routes=exec_res.get("routes"), samples=samples, **nav))
+                if (outcome["kind"] == "error" and objective and
+                        outcome["stop_reason"] in {"TIMEOUT", "ROUTE_BLOCKED", "ROUTE_DRIFT", "NO_HEADING", "CAMERA_LOST"}):
+                    positions = [[row["x"], row["y"]] for row in samples
+                                 if row.get("x") is not None and row.get("y") is not None]
+                    stride = max(1, (len(positions) + 10) // 12)
+                    nav_failure = dict(nav, camera_measured=any(row.get("camera_yaw_deg") is not None for row in samples),
+                                       positions_xy=positions[:-1:stride] + positions[-1:],
+                                       detail=outcome["reason"][:150])
+                    if exec_res.get("game_state"):
+                        last_gs = exec_res["game_state"]
             target_desc = outcome["target"]
             elapsed_act_s = round(time.monotonic() - t_act, 2)
 
@@ -2431,6 +2464,32 @@ def run_player_turn(
             action_error_count = 0
             if has_resolveur_directive:
                 directive_actions_succeeded += 1
+
+        if nav_failure and not STOP_REQUEST_PATH.is_file() and objectives.controlled(last_gs):
+            if use_live_driver:
+                last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
+            if (use_live_driver and last_gs.get("telemetry_version") == "5" and nav_failure["camera_measured"]
+                    and nav_failure["stop_reason"] in ("TIMEOUT", "ROUTE_DRIFT")):
+                from driver.camera import Camera
+                camera = Camera(driver_mod, remote_url)
+                out = SESSIONS_DIR / str(session_id) / "shots" / f"panorama_{next_seq:04d}.png"
+                try:
+                    nav_failure["panorama_deg"] = camera.panorama(out)
+                    last_shot_path = str(out)
+                    _emit_event(dict(type="panorama", hop=next_seq, path=str(out), trace=camera.log))
+                except Exception as exc:
+                    _emit_event(dict(type="panorama_error", hop=next_seq, error=str(exc), trace=camera.log))
+                    if STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser":
+                        return _stopped_report(step_idx)
+                last_gs = driver_mod.read_game_state()
+                if STOP_REQUEST_PATH.is_file() or driver_mod.is_stop_requested():
+                    return _stopped_report(step_idx)
+            reason = f"Déplacement vers {nav_failure['target']} interrompu ({nav_failure['stop_reason']})"
+            return HandoffReport(session_id=session_id, seq=next_seq, from_nest="Joueur", to_nest="Resolveur",
+                                 status="OBJECTIVE_BLOCKED", reason=reason, summary_md=reason,
+                                 game_state=last_gs, screenshot_path=last_shot_path,
+                                 data=dict(ui_mode="HUD_INGAME", navigation=nav_failure,
+                                           suggested_nest="Navigation", campaign_brief=campaign.brief()))
 
         # Escalade immediate CONSECUTIVE_ERRORS des que 2 pas consecutifs echouent (meme si max_steps == 2)
         if action_error_count >= MAX_CONSECUTIVE_ERRORS:

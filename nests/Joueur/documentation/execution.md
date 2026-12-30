@@ -9,3 +9,5 @@ Omettre expected_result si aucun effet ne convient. Effets possibles : moved, ta
 - Approche une cible par son identifiant exact, sélectionne-la avec e et vérifie avant r. L'arrivée ne prouve aucune interaction. Sur TERMINAL, lis les choix sur l'image. Le HUD peut rester figé. Distingue la quantité possédée du coût demandé.
 - Clavier en priorité. Dans un menu, appuie-toi sur les commandes mesurées et les contrôles actifs. Une capture texte incomplète permet {"need_vision":true}. Demande {"need_manual":true} pour le manuel.
 - done exige dans summary le résultat précis observé. blocked exige dans reason le fait bloquant et l'information qui manque. interruption signale un imprévu avec reason. Ces trois réponses rendent la main au Résolveur. Laisse-lui le choix de la suite et du spécialiste.
+
+Sur le HUD d’exploration v5, si tu dois seulement changer la vue, utilise {"action":"rotate_camera","args":{"steps":1}}. Chaque pas vaut 45°, positif vers la gauche, négatif vers la droite. Laisse le pilote gérer la pause. Pour atteindre un point connu, utilise navigate avec son poi_key. Le pilote gère le panorama si tu restes bloqué.

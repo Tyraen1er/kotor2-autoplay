@@ -479,6 +479,7 @@ def find_kotor2_window() -> dict[str, Any] | None:
                 matches.append(
                     {
                         "hwnd": hwnd,
+                        "foreground": win32gui.GetForegroundWindow() == hwnd,
                         "pid": pid,
                         "exe": exe,
                         "title": title,

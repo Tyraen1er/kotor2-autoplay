@@ -198,6 +198,17 @@ def _plan_turn(backend, incoming, session_id, seq, consulted, quota, dry_run, pl
 
     visited = {_get_field(r, "from_nest") for r in consulted}
     remaining = max(0, quota - len(consulted))
+    movement = origin.data.get("navigation") if origin.status == "OBJECTIVE_BLOCKED" else None
+    if movement and STOP_REQUEST_PATH.is_file():
+        return stop("Arrêt demandé", "STOPPED_BY_USER")
+    if movement and remaining and "Navigation" not in visited:
+        question = (f"Dans {gs.get('module')}, le déplacement vers {movement['target']} échoue "
+                    f"({movement['stop_reason']}). Diagnostique la trace et propose un détour praticable. "
+                    "Conserve l'identité de la cible. Signale toute incertitude sur le passage.")
+        return expertise.consultation(origin, "Navigation", question, session_id, seq, visual=True)
+    if movement:
+        # A movement failure by itself provides no new evidence about a quest or puzzle.
+        remaining = 0
     rerouted = expertise.redirect(incoming, origin, visited, remaining, session_id, seq)
     if rerouted:
         return rerouted
@@ -209,6 +220,8 @@ def _plan_turn(backend, incoming, session_id, seq, consulted, quota, dry_run, pl
     facts = {k: gs[k] for k in fields if gs.get(k) is not None}
     prompt = "\n".join([
         plan.brief(),
+        ("Obstacle de déplacement. Exploite le diagnostic, propose un détour ou change le plan. "
+         + expertise.compact(movement, 720)) if movement else "",
         f"{origin.status} | {mode} | vérifié={origin.data.get('verified', False)} | {origin.reason[:350]}",
         expertise.compact(facts, 1500),
         str(origin.data.get("review") or "")[:180],
@@ -223,7 +236,7 @@ def _plan_turn(backend, incoming, session_id, seq, consulted, quota, dry_run, pl
         prompt += f"\nSuggestion du Joueur à vérifier : {suggestion}"
     needs_image = (mode not in ("HUD_INGAME", "LOADING") or origin.status == "OBJECTIVE_BLOCKED"
                    or (origin.status == "OBJECTIVE_REACHED" and not origin.data.get("verified")))
-    image_path = origin.screenshot_path if needs_image and not dry_run else ""
+    image_path = origin.screenshot_path if needs_image and not dry_run and not movement else ""
     if gs.get("fresh") and gs.get("dlg_active") and gs.get("dlg_replies"):
         image_path = ""
     for attempt in range(2):

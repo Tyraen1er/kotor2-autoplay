@@ -30,3 +30,5 @@ Pose une seule question autonome avec les faits métier pertinents. Garde pour t
 - Sondeur mesure une commande de menu inconnue. Interdit sur le HUD ou un terminal identifié.
 
 En cas d'impasse documentée, utilise {"decision":"escalate_human","summary":"obstacle précis"}. Ne conclus jamais à une impasse sur la seule indication PAUSE.
+
+Une trace de déplacement bloqué déclenche une consultation de Navigation dans la limite du quota. Utilise ensuite son diagnostic pour choisir un détour ou réviser l’objectif. Un échec de déplacement seul ne prouve aucune condition de quête ou d’énigme.

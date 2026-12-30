@@ -79,6 +79,37 @@ class TestObjectives(unittest.TestCase):
         return self.solver.run_solver_turn(self.backend, report, session_id=self.sid,
                                            next_seq=seq, dry_run=True, plan=self.plan)
 
+    def test_no_phantom_companion_when_stuck_in_solo_prologue(self):
+        tools = load_nest_module("Navigation", "content/tools.py")
+        for party in (None, [], [{"name": "Atton", "x": 40., "y": 53.}]):
+            result = tools.diagnose_movement_block([[1., 2.], [1., 2.]], solo_mode=False, party_members=party)
+            self.assertEqual(result["diagnosis"], "SPATIAL_STAGNATION")
+            self.assertNotIn("toggle_solo", result["recommendations"])
+
+    def test_mechanical_block_routes_to_navigation_once(self):
+        from unittest.mock import patch
+        self.plan.apply(batch(WALK, OPEN), self.origin)
+        samples = [dict(x=i/10., y=2., key="w", yaw_deg=12) for i in range(60)]
+        self.pilot.execute.return_value = dict(ok=False, stop_reason="TIMEOUT", planner="wok",
+                                              trace=samples, game_state=HUD, poi_key=POI["poi_key"])
+        failure = self.play()
+        self.assertEqual(failure.status, "OBJECTIVE_BLOCKED")
+        self.assertEqual(self.pilot.execute.call_count, 1)
+        request = self.solve(failure)
+        self.backend.chat_json.assert_not_called()
+        self.assertEqual(request.to_nest, "Navigation")
+        self.assertEqual(request.data["navigation"]["positions_xy"][-1], [5.9, 2.])
+        self.assertLessEqual(len(request.data["navigation"]["positions_xy"]), 13)
+        log = (self.root/self.sid/"player_actions.jsonl").read_text(encoding="utf-8")
+        trace = next(json.loads(l) for l in log.splitlines() if json.loads(l)["type"]=="navigation_trace")
+        self.assertEqual(len(trace["samples"]), 60)
+        reply = HandoffReport(session_id=self.sid, seq=5, from_nest="Navigation", to_nest="Resolveur",
+                              incident_id=failure.incident_id,status="RESPONSE",directive="Contourner la cloison.")
+        self.backend.chat_json.side_effect = [consult("Enigmes"),batch(operation="resume")]
+        with patch.object(self.solver, "list_incident_reports", return_value=[failure]):
+            self.assertEqual(self.solve(reply,6).to_nest, "Joueur")
+        self.assertEqual(self.backend.chat_json.call_count, 2)
+
     def test_detour_resume_persistence_and_stale_report(self):
         self.plan.apply(batch(USE, LOOT), self.origin)
         suspended = self.plan.top.copy()

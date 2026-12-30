@@ -7,16 +7,15 @@ Double usage sans duplication :
        sauvegarde pré-préparée (supporte `005EBO`, `103per`, etc., insensible à la casse).
      Sauvegarde le JSON dans `%TEMP%\\kotor2_area_map.json`.
 
-  2. Exploitation temps réel (stdlib + `PIL` optionnel) :
-     charge `%TEMP%\\kotor2_area_map.json`, calibre une grille fine des couloirs
-     praticables depuis une capture `1024x768` de l'écran Carte (`M`), calcule des
-     itinéraires multi-waypoints (A* sur grille Carte ou graphe de waypoints `.git`),
-     et produit un briefing tactique compact pour Mistral 5 Nano.
+  2. Exploitation temps réel :
+     A* sur les surfaces WOK (PyKotor et Shapely 2), grille de carte ou
+     graphe de repères en l’absence de géométrie.
 """
 
 from __future__ import annotations
 
 import argparse
+from functools import cached_property
 import heapq
 import json
 import math
@@ -174,6 +173,9 @@ class AreaSectorMap:
 
     def __init__(self, data: dict[str, Any]) -> None:
         self.data = data
+        self.margin = 0.
+        self.planner = "unknown"
+        self.installation = KOTOR2_DIR
         self.module: str = str(data.get("module", ""))
         self.area_name: str = str(data.get("area_name", ""))
         self.grid_cols: int = max(4, int(data.get("grid_cols", 18)))
@@ -195,7 +197,12 @@ class AreaSectorMap:
         target_path = Path(path) if path is not None else get_default_map_json()
         self.data["fine_grid"] = self.fine_grid
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        scratch = target_path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            scratch.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            scratch.replace(target_path)
+        finally:
+            scratch.unlink(missing_ok=True)
         return target_path
 
     # --- Projections Monde (X, Y) <-> Carte UV [0..1] <-> Secteurs ---
@@ -281,13 +288,14 @@ class AreaSectorMap:
         excluded = {str(k).strip().lower() for k in (exclude_keys or ()) if str(k).strip()}
         all_entries = [
             p for p in (self.pois + self.waypoints)
-            if not any(_poi_keys_equivalent(str(p.get("poi_key", "")), ek) for ek in excluded)
+            if not any(_poi_keys_equivalent(key, ek) for ek in excluded
+                       for key in [p.get("poi_key", ""), *p.get("alias_keys", [])])
         ]
 
         # 0. Correspondance directe par cle d'instance stable `poi_key` (tolere .1f et .2f)
         for p in all_entries:
             pkey = str(p.get("poi_key", ""))
-            if pkey and _poi_keys_equivalent(pkey, ql):
+            if pkey and any(_poi_keys_equivalent(k, ql) for k in (pkey, *p.get("alias_keys", []))):
                 return {
                     "label": f"{p.get('tag') or p.get('name')} [{p.get('sector')}]",
                     "kind": str(p.get("kind", "poi")),
@@ -344,6 +352,13 @@ class AreaSectorMap:
                 "ambiguous_candidates": [],
             }
 
+        if ql.count(":") >= 2 and ("@" in ql or "#" in ql):
+            raise ValueError(f"Instance absente ou exclue : {q}")
+        matching_aliases = [p for p in all_entries if ql in p.get("aliases", [])]
+        if len(matching_aliases) == 1 and not any(
+                ql == f"{p.get('kind')}:{p.get('tag')}".lower() for p in all_entries):
+            return self.resolve_target(matching_aliases[0]["poi_key"], from_xy=from_xy,
+                                       exclude_keys=exclude_keys)
         sec_direct = _try_sector(q)
         if sec_direct is not None:
             return sec_direct
@@ -391,7 +406,7 @@ class AreaSectorMap:
                     tag = str(p.get("tag", "")).lower()
                     name = str(p.get("name", "")).lower()
                     kind = str(p.get("kind", "")).lower()
-                    is_exact = sub_low == tag or (bool(name) and sub_low == name)
+                    is_exact = sub_low == tag or (bool(name) and sub_low == name) or sub_low == p.get("template")
                     is_partial = (not is_exact) and (sub_low in tag or (bool(name) and sub_low in name))
                     if not (is_exact or is_partial):
                         continue
@@ -435,7 +450,7 @@ class AreaSectorMap:
                 for p in all_entries:
                     tag = str(p.get("tag", "")).lower()
                     name = str(p.get("name", "")).lower()
-                    if ql == tag or (bool(name) and ql == name):
+                    if ql == tag or (bool(name) and ql == name) or ql == p.get("template"):
                         exact_any.append(p)
                     elif ql in tag or (bool(name) and ql in name):
                         partial_any.append(p)
@@ -686,9 +701,22 @@ class AreaSectorMap:
                 waypoints_out.append((round(wx, 2), round(wy, 2)))
         return waypoints_out or [(round(goal_xy[0], 2), round(goal_xy[1], 2))]
 
+    @cached_property
+    def surface(self):
+        if self.data.get("map_schema") != 2:
+            return None
+        from driver import walkmesh
+        return walkmesh.load(self.installation, self.module.lower(), tuple(self.data.get("rooms") or ()))
+
     def plan_path(
-        self, start_xy: tuple[float, float], goal_xy: tuple[float, float]
+        self, start_xy: tuple[float, float], goal_xy: tuple[float, float], stop_dist: float = 2.2,
     ) -> list[tuple[float, float]]:
+        self.margin = 0.
+        if self.surface is not None:
+            self.planner = "wok"
+            path, self.margin = self.surface.plan(start_xy, goal_xy, stop_dist)
+            return path
+        self.planner = "map_grid" if self.fine_grid else "waypoints"
         fine = self._plan_on_fine_grid(start_xy, goal_xy)
         if fine:
             return fine
@@ -842,6 +870,7 @@ def _build_area_map_from_roots(
     git_root: Any,
     pc_info: dict[str, Any] | None = None,
     source: str = "save",
+    installation: Path = KOTOR2_DIR,
 ) -> AreaSectorMap:
     mp = are_root.get_struct("Map") if are_root.exists("Map") else None
     am = git_root.get_struct("AreaMap") if git_root.exists("AreaMap") else None
@@ -876,6 +905,9 @@ def _build_area_map_from_roots(
             "module": module_name.lower(),
             "area_name": resolved_area_name,
             "source": source,
+            "map_schema": 2,
+            "rooms": [str(room.acquire("RoomName", "")).strip().lower()
+                      for room in are_root.get_list("Rooms")] if are_root.exists("Rooms") else [],
             "grid_cols": grid_cols,
             "grid_rows": grid_rows,
             "map_calib": map_calib,
@@ -884,6 +916,7 @@ def _build_area_map_from_roots(
             "waypoints": [],
         }
     )
+    temp_map.installation = installation
     pc["sector"] = temp_map.world_to_sector(float(pc.get("x", 0.0)), float(pc.get("y", 0.0)))
     temp_map.pc_initial["sector"] = pc["sector"]
 
@@ -931,32 +964,30 @@ def _build_area_map_from_roots(
             )
 
     if git_root.exists("Placeable List"):
+        from driver import placeables
+        placed, templates = placeables.index(installation, module_name.lower())
         for p in git_root.get_list("Placeable List"):
             px_ = round(float(p.acquire("X", 0.0)), 2)
             py_ = round(float(p.acquire("Y", 0.0)), 2)
-            tag = str(p.acquire("Tag", "")).strip()
-            resref = str(p.acquire("TemplateResRef", "")).strip()
-            useable = bool(p.acquire("Useable", 0))
-            has_inv = bool(p.acquire("HasInventory", 0))
-            key_str = f"{tag} {resref}".lower()
+            info = placeables.identify(p, placed, templates)
+            tag, ref = info["tag"], info["template"]
+            key_str = f"{tag} {ref}".lower()
             if any(k in key_str for k in WORKBENCH_KEYWORDS):
                 kind = "workbench"
-            elif any(k in key_str for k in TERMINAL_KEYWORDS):
+            elif info["on_used"] == "a_compdlg" or any(k in key_str for k in TERMINAL_KEYWORDS):
                 kind = "terminal"
-            elif useable or has_inv or "container" in key_str or "locker" in key_str:
+            elif info["useable"] or info["inventory"] or "container" in key_str or "locker" in key_str:
                 kind = "container"
             else:
                 continue
-            pois.append(
-                {
-                    "kind": kind,
-                    "tag": tag or resref,
-                    "x": px_,
-                    "y": py_,
-                    "useable": useable,
-                    "sector": temp_map.world_to_sector(px_, py_),
-                }
-            )
+            aliases = []
+            if ref and ref != tag:
+                aliases.append(f"{kind}:{ref}")
+                if kind == "terminal" and info["useable"] and not any(k in tag for k in TERMINAL_KEYWORDS):
+                    aliases.append(f"container:{tag}")  # Old saved maps labelled usable consoles as loot.
+            keys = [make_poi_key(module_name, *alias.split(":", 1), px_, py_) for alias in aliases]
+            pois.append(dict(info, kind=kind, x=px_, y=py_, aliases=aliases, alias_keys=keys,
+                             sector=temp_map.world_to_sector(px_, py_)))
 
     if git_root.exists("TriggerList"):
         for t in git_root.get_list("TriggerList"):
@@ -1190,9 +1221,9 @@ def extract_from_installation(
         for f in modules_dir.iterdir():
             if f.is_file() and f.name.lower() in target_names:
                 candidate_archives.append(f)
-        # Charger .rim avant _s.rim puis .mod (priorité override)
+        # Premier fichier retenu pour chaque ressource, priorité au .mod.
         order = {f"{mod_low}.rim": 0, f"{mod_low}_s.rim": 1, f"{mod_low}.mod": 2}
-        candidate_archives.sort(key=lambda p: order.get(p.name.lower(), 9))
+        candidate_archives.sort(key=lambda p: order.get(p.name.lower(), 9), reverse=True)
 
     for arch_path in candidate_archives:
         ext = arch_path.suffix.lower()
@@ -1252,6 +1283,7 @@ def extract_from_installation(
         git_root=git_root,
         pc_info=pc_info,
         source=src_label,
+        installation=root_dir,
     )
     if map_out is not None:
         resolved_out = get_default_map_json() if map_out is _DEFAULT_MAP_SENTINEL else Path(map_out)
