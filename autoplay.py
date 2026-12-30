@@ -36,7 +36,7 @@ from core.paths import (
 from core.relay import SequentialRelayOrchestrator
 from core.specialist_runner import load_nest_tools
 
-V5_SWKOTOR2_SHA256 = "5E4ACFB97EF2F9A6BF773E8BA9746DAB318C99A72FAFAA263479BE91BCF4B34D"
+V5_SWKOTOR2_SHA256 = "F0652A42B30A9AA21F7B4FE3D1F73CCBD305977C772BE998E583B13AF1970420"
 V4_SWKOTOR2_SHA256 = "8CFAD5A33707E344744D0AE305E30AF7F2F6D5580DBDEF593709E6BE519D3864"
 EXPECTED_SWKOTOR2_SHA256 = "8773379564F223F433909E5A763BE19C6AAA3E49EDFDD57ABEFD12E90FE2FE35"
 LEGACY_V2_SWKOTOR2_SHA256 = "23494378F3BC3C8B36261DD87A79F1BE54667F1805DFBB0D30750BC46F1A821E"
@@ -88,7 +88,9 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     if KOTOR2_EXE.is_file():
         actual_sha = _sha256_file(KOTOR2_EXE)
         has_ov = _has_ovpatch_section(KOTOR2_EXE)
-        sha_ok = actual_sha in (V5_SWKOTOR2_SHA256, V4_SWKOTOR2_SHA256, EXPECTED_SWKOTOR2_SHA256, LEGACY_V2_SWKOTOR2_SHA256) or has_ov
+        broken_v5 = actual_sha == "5E4ACFB97EF2F9A6BF773E8BA9746DAB318C99A72FAFAA263479BE91BCF4B34D"
+        sha_ok = not broken_v5 and (actual_sha in (V5_SWKOTOR2_SHA256, V4_SWKOTOR2_SHA256,
+                                                  EXPECTED_SWKOTOR2_SHA256, LEGACY_V2_SWKOTOR2_SHA256) or has_ov)
         if actual_sha == V5_SWKOTOR2_SHA256:
             variant = "telemetry_dev v5 + combat_log_all (cap caméra)"
         elif actual_sha == V4_SWKOTOR2_SHA256:
@@ -97,6 +99,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             variant = "telemetry_dev v3 match"
         elif actual_sha == LEGACY_V2_SWKOTOR2_SHA256:
             variant = "telemetry_dev v2 match"
+        elif broken_v5:
+            variant = "ancienne v5 à remplacer, relevés figés sans saisie"
         elif has_ov:
             variant = ".ovpatch present"
         else:
@@ -271,65 +275,65 @@ def _check_game_window_running(allow_local_driver: bool) -> tuple[bool, str]:
 
 
 def _ensure_game_running_for_continue(allow_local_driver: bool) -> tuple[bool, str]:
-    """Lance KotOR 2, passe les intros et charge la 1re sauvegarde si le jeu est ferme (--auto-launch)."""
-    ok_win, err_win = _check_game_window_running(allow_local_driver)
-    if ok_win:
-        return True, "already_running"
-
-    import time
+    """Distinguer la fenêtre Steam, le menu et l'arrivée en partie."""
+    import requests
     import driver.kotor2_driver as drv
+    from driver.startup import resume, trace
 
-    remote_url = drv.resolve_remote_url("local" if allow_local_driver else "auto", require_server=not allow_local_driver)
-    if STOP_REQUEST_PATH.is_file():
-        return False, "STOPPED_BY_USER"
-
-    print("[CONTINUE] KotOR 2 ferme : lancement automatique via Steam / pilote...", flush=True)
-    if remote_url:
-        import requests
-
-        r = requests.post(f"{remote_url.rstrip('/')}/launch", json={"timeout": 60.0, "min_width": 800}, timeout=70)
-        if r.status_code == 423:
+    trace("begin", message="Vérification de la fenêtre KotOR 2.")
+    stage = "DRIVER_UNAVAILABLE"
+    try:
+        if drv.is_stop_requested():
             return False, "STOPPED_BY_USER"
-        r.raise_for_status()
-    else:
-        os.startfile("steam://rungameid/208580")  # type: ignore[attr-defined]
-
-    if not drv.interruptible_sleep(2.5):
-        return False, "STOPPED_BY_USER"
-
-    print("[CONTINUE] Attente du menu principal (passage des intros)...", flush=True)
-    deadline = time.monotonic() + 45.0
-    reached_menu = False
-    while time.monotonic() < deadline and not STOP_REQUEST_PATH.is_file():
-        try:
-            gs = drv.read_game_state()
-            if gs.get("fresh") is True and gs.get("ingame") is True and gs.get("leader_valid") is True:
-                return True, "already_in_game"
-            img_wait = drv.do_capture(grid=False, focus=True, remote_url=remote_url)
-            if drv.is_main_menu_image(img_wait):
-                reached_menu = True
-                if not drv.interruptible_sleep(3.0):
-                    return False, "STOPPED_BY_USER"
-                break
-            drv.do_press("enter", hold=0.08, remote_url=remote_url)
-        except Exception as exc:
-            if STOP_REQUEST_PATH.is_file() or exc.__class__.__name__ == "StoppedByUser":
+        remote_url = drv.resolve_remote_url("local" if allow_local_driver else "auto",
+                                            require_server=not allow_local_driver)
+        if remote_url:
+            response = requests.get(f"{remote_url.rstrip('/')}/status", timeout=3.)
+            response.raise_for_status()
+            window = response.json()["window"]
+        else:
+            window = drv.find_kotor2_window()
+        cold = not window
+        if cold:
+            stage = "LAUNCH_FAILED"
+            trace("launch", message="Démarrage de KotOR 2 via Steam.")
+            if drv.is_stop_requested():
                 return False, "STOPPED_BY_USER"
-        if not drv.interruptible_sleep(1.2):
+            if remote_url:
+                response = requests.post(f"{remote_url.rstrip('/')}/launch",
+                                         json={"timeout": 60., "min_width": 800}, timeout=70)
+                if response.status_code == 423:
+                    return False, "STOPPED_BY_USER"
+                if response.status_code == 504:
+                    return False, "WINDOW_TIMEOUT · Steam lancé, fenêtre de jeu non détectée après 60 s."
+                response.raise_for_status()
+                result = response.json()
+                window = result.get("window")
+                cold = not result.get("already_running")
+                if not window:
+                    return False, "WINDOW_TIMEOUT · Le pilote n’a pas confirmé la fenêtre de jeu."
+            else:
+                os.startfile("steam://rungameid/208580")  # type: ignore[attr-defined]
+                for _ in range(120):
+                    if not drv.interruptible_sleep(.5):
+                        return False, "STOPPED_BY_USER"
+                    window = drv.find_kotor2_window()
+                    if window and window.get("width", 0) >= 800:
+                        break
+                else:
+                    return False, "WINDOW_TIMEOUT · Steam lancé, fenêtre de jeu non détectée après 60 s."
+        trace("window", window={k: window.get(k) for k in ("pid", "width", "height", "foreground")}, cold=cold)
+        stage = "RESUME_FAILED"
+        return resume(drv, remote_url, cold=cold)
+    except drv.StoppedByUser:
+        return False, "STOPPED_BY_USER"
+    except Exception as exc:
+        if drv.is_stop_requested():
             return False, "STOPPED_BY_USER"
-
-    if STOP_REQUEST_PATH.is_file():
-        return False, "STOPPED_BY_USER"
-    if not reached_menu:
-        return False, f"Menu principal KotOR 2 non atteint apres lancement ({err_win})."
-
-    print("[CONTINUE] Menu principal detecte : chargement de la derniere sauvegarde (load_first_save)...", flush=True)
-    load_res = drv.run_ui_macro("load_first_save", args={"from_ingame": False}, remote_url=remote_url)
-    if isinstance(load_res, dict) and load_res.get("stopped"):
-        return False, "STOPPED_BY_USER"
-    if isinstance(load_res, dict) and load_res.get("ok"):
-        return True, "loaded_first_save"
-    return False, f"Echec du chargement automatique de la sauvegarde : {load_res}"
+        message = {"DRIVER_UNAVAILABLE": "Pilote indisponible",
+                   "LAUNCH_FAILED": "Échec du lancement Steam",
+                   "RESUME_FAILED": "Fenêtre détectée, reprise interrompue"}[stage]
+        return False, f"{stage} · {message} ({type(exc).__name__} {str(exc)[:155]})."
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -347,9 +351,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             ok_win, err_win = _check_game_window_running(allow_local)
         if not ok_win:
-            status_out = "STOPPED_BY_USER" if err_win == "STOPPED_BY_USER" else "GAME_NOT_RUNNING"
-            print(json.dumps({"ok": False, "status": status_out, "error": err_win}, indent=2, ensure_ascii=False))
-            return 0 if status_out == "STOPPED_BY_USER" else 4
+            from driver.startup import trace
+            status, sep, reason = err_win.partition(" · ")
+            if err_win == "STOPPED_BY_USER":
+                reason = "Arrêt demandé par l’utilisateur."
+            elif not sep:
+                status, reason = "GAME_NOT_RUNNING", err_win
+            trace("end", status=status, message=reason)
+            if getattr(args, "_outcome", None) is not None:
+                args._outcome.update(status=status, reason=reason)
+            print(json.dumps({"ok": False, "status": status, "error": reason}, indent=2, ensure_ascii=False))
+            return 0 if status == "STOPPED_BY_USER" else 4
+        if getattr(args, "auto_launch", False):
+            from driver.startup import trace
+            trace("ready", status=err_win)
 
     orch = SequentialRelayOrchestrator(
         backend_mode=args.backend,

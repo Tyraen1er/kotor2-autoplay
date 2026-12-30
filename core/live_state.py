@@ -100,7 +100,7 @@ def ending(phase, code, stopped, last):
     if code == 3:
         return "error", "Partie déjà ouverte · utiliser le choix 2"
     if code == 4:
-        return "error", "Jeu introuvable ou chargement impossible"
+        return "error", str(last.get("reason") or "Échec de la reprise du jeu")[:255]
     if code == 2:
         return "error", "Pilote indisponible ou campagne déjà en cours"
     if stopped or status == "STOPPED_BY_USER":
@@ -164,7 +164,12 @@ def snapshot(launch, logs=LOGS_DIR):
     elif phase == "handover":
         state, reason = "starting", "Personnage créé · lancement de la campagne"
     elif phase in ("new-game", "run"):
-        state, reason = ("stopping", "Arrêt demandé · fin de l’action en cours") if stopped else ("active", "")
+        if stopped:
+            state, reason = "stopping", "Arrêt demandé · fin de l’action en cours"
+        elif phase == "run" and launch.get("startup") and not sid:
+            state, reason = "starting", launch["startup"]
+        else:
+            state, reason = "active", ""
     else:
         outcome = launch.get("outcome") or {}
         if outcome.get("status") and outcome["status"] != last.get("status"):

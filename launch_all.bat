@@ -115,8 +115,7 @@ echo --- Lancement boucle de jeu autonome continue (lancement auto KotOR 2 si fe
 python -B launcher.py run --continuous --auto-launch --goal "Explorer, dialoguer et progresser dans KotOR 2"
 if "%ERRORLEVEL%"=="4" (
     echo.
-    echo [INFO] Impossible de lancer ou charger KotOR 2 ^(GAME_NOT_RUNNING^).
-    echo        Verifie que Steam/KotOR 2 demarre correctement ou utilise le choix [1] pour une nouvelle partie.
+    echo [INFO] Reprise interrompue. Voir le motif ci-dessus et logs\runtime\startup.jsonl.
 )
 goto :end
 

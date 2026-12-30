@@ -838,6 +838,8 @@ def run_ui_macro(
         res = drv.do_click(sx, sy, backend=backend, remote_url=remote_url)
         if isinstance(res, dict) and res.get("stopped"):
             raise StoppedByUser(str(res.get("stop_reason") or get_stop_reason()))
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise RuntimeError(f"Clic refusé ({res.get('error', 'pilote')})")
         return res
 
     def press_key(key: str, *, hold: float = 0.08) -> None:
@@ -1063,46 +1065,52 @@ def run_ui_macro(
         if m == "load_first_save":
             from_ingame = bool(a.get("from_ingame", False))
             from_game_over = bool(a.get("from_game_over", False))
-            if from_game_over:
-                press_key("enter", hold=0.08)
-                _sleep(0.8)
-                gs_chk = drv.read_game_state()
-                if gs_chk.get("fresh") and gs_chk.get("ingame") is True and gs_chk.get("hp", 1) <= 0:
+            if a.get("startup") in ("main_menu", "save_list") and not from_game_over and not from_ingame:
+                from driver.startup import load_native
+                result = load_native(drv, a["startup"], menu_click, _sleep)
+                if result is not None:
+                    return result
+            else:
+                if from_game_over:
+                    press_key("enter", hold=0.08)
+                    _sleep(0.8)
+                    gs_chk = drv.read_game_state()
+                    if gs_chk.get("fresh") and gs_chk.get("ingame") is True and gs_chk.get("hp", 1) <= 0:
+                        menu_click(300, 195)
+                        _sleep(0.35)
+                        menu_click(340, 678)
+                elif from_ingame:
+                    press_key("esc", hold=0.08)
+                    _sleep(0.55)
+                    menu_click(280, 235)
+                    _sleep(0.65)
                     menu_click(300, 195)
                     _sleep(0.35)
                     menu_click(340, 678)
-            elif from_ingame:
-                press_key("esc", hold=0.08)
-                _sleep(0.55)
-                menu_click(280, 235)
-                _sleep(0.65)
-                menu_click(300, 195)
-                _sleep(0.35)
-                menu_click(340, 678)
-                _sleep(0.45)
-                menu_click(512, 384)
-            else:
-                menu_click(620, 390)
-                _sleep(0.75)
-                menu_click(300, 195)
-                _sleep(0.35)
-                menu_click(340, 678)
-            _sleep(float(a.get("wait_load_s", 7.5)))
-            if not drv.read_game_state().get("leader_valid"):
-                menu_click(512, 384)
-                _sleep(0.5)
-            deadline = time.monotonic() + 15
-            while control_issue(drv.read_game_state()) and time.monotonic() < deadline:
-                _sleep(0.2)
-            final_gs = drv.read_game_state()
-            final_issue = control_issue(final_gs)
-            if final_issue is not None:
-                return {
-                    "ok": False,
-                    "macro": m,
-                    "error": f"Rechargement non confirme ({final_issue})",
-                    "game_state": final_gs,
-                }
+                    _sleep(0.45)
+                    menu_click(512, 384)
+                else:
+                    menu_click(620, 390)
+                    _sleep(0.75)
+                    menu_click(300, 195)
+                    _sleep(0.35)
+                    menu_click(340, 678)
+                _sleep(float(a.get("wait_load_s", 7.5)))
+                if not drv.read_game_state().get("leader_valid"):
+                    menu_click(512, 384)
+                    _sleep(0.5)
+                deadline = time.monotonic() + 15
+                while control_issue(drv.read_game_state()) and time.monotonic() < deadline:
+                    _sleep(0.2)
+                final_gs = drv.read_game_state()
+                final_issue = control_issue(final_gs)
+                if final_issue is not None:
+                    return {
+                        "ok": False,
+                        "macro": m,
+                        "error": f"Rechargement non confirme ({final_issue})",
+                        "game_state": final_gs,
+                    }
             _guard_stop()
             hb_auto_paused = False
             try:

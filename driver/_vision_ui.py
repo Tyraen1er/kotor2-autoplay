@@ -241,6 +241,13 @@ def detect_ui_mode(gs: dict[str, Any] | None, img: Image.Image | None = None) ->
       - "HUD_INGAME"
       - "MODAL_GUI"
     """
+    panel = ((gs or {}).get("menu") or {}).get("screen_id")
+    if panel == "mainmenu_p" and not (gs.get("fresh") and gs.get("ingame")):
+        return "MAIN_MENU"
+    if panel == "loadscreen_p":
+        return "LOADING"
+    if panel == "saveload_p":
+        return "MODAL_GUI"
     letterbox = _has_letterbox_bars(img) if img is not None else False
     main_menu_img = is_main_menu_image(img) if img is not None else False
 

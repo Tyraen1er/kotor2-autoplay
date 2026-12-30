@@ -70,7 +70,7 @@ Le mode `TERMINAL` reconnaît les deux panneaux de la console même lorsque le H
 
 Le pilote charge les surfaces praticables WOK des pièces du module avec PyKotor et Shapely 2. Il vérifie chaque segment, privilégie une marge de 52 cm et essaie ensuite 32 puis 16 cm. Le calcul est plan et statique. Des étages superposés, des portes et des acteurs peuvent encore exiger un détour. Les cartes anciennes sont régénérées. Les identifiants des objets sauvegardés et des modèles d’origine restent utilisables lorsque la correspondance est unique.
 
-La variante D20 `combat_log_all` + `telemetry_dev_v5` (commit `14fc5c0`) fournit le cap de la caméra en exploration. La v4 garde la navigation par orientation du leader. Installer Shapely 2 dans l’environnement Python du lanceur et vérifier les dépendances avec `python -B autoplay.py doctor`. Le patch v5 ne crée aucun raccourci clavier. Le pilote règle la durée des touches A et D et contrôle l’angle obtenu à partir des mesures du moteur.
+La variante D20 `combat_log_all` + `telemetry_dev_v5` (commit `54b4f1e`) fournit le cap de la caméra en exploration. La v4 garde la navigation par orientation du leader. Installer Shapely 2 dans l’environnement Python du lanceur et vérifier les dépendances avec `python -B autoplay.py doctor`. Le patch v5 ne crée aucun raccourci clavier. Le pilote règle la durée des touches A et D et contrôle l’angle obtenu à partir des mesures du moteur.
 
 Commandes de diagnostic à utiliser hors campagne, avec la fenêtre du jeu au premier plan sur le HUD d’exploration v5.
 
@@ -83,6 +83,14 @@ python -B driver/kotor2_driver.py camera --panorama logs/panorama.png
 Un pas positif vise 45° vers la gauche. Le panorama vise huit caps espacés de 45° avec une tolérance de 4° et revient au cap initial si le contrôle est conservé. Le jeu avance durant la prise de vues. Le pilote peut lever puis rétablir la pause manuelle. Une interruption, un changement de scène, une perte de focus ou un cap invalide interrompent le balayage.
 
 En campagne, chaque trajet produit un événement `navigation_trace` dans le fichier de session `player_actions.jsonl`. Il conserve les itinéraires et les mesures après les frappes. Un délai dépassé ou une dérive peut déclencher une planche `shots/panorama_*.png` si la caméra a fourni des mesures valides. Une seule image est alors transmise à Navigation via le Résolveur. Si la prise de vues échoue, l’événement `panorama_error` en indique la raison et la capture simple reste disponible.
+
+## Reprendre une partie
+
+Le choix 2 de `launch_all.bat` vérifie d’abord la fenêtre puis le panneau actif. Il démarre Steam si nécessaire. Au menu principal, il ouvre la liste des sauvegardes. Si la liste est déjà ouverte hors partie, il reprend directement à cette étape. Il charge la première ligne et attend deux mesures du personnage avant de lancer les nids. Une partie déjà active reste en cours. F12 et Pause/Attn interrompent aussi cette préparation.
+
+Le pilote reconnaît les panneaux natifs `mainmenu_p`, `saveload_p` et `loadscreen_p`. Il vérifie la progression des compteurs. Depuis le correctif D20 `54b4f1e`, les panneaux sont mesurés même sans frappe. L’ancienne v5 (`5E4ACFB9…`) peut rester figée. Lancer `python -B autoplay.py doctor` pour identifier la version installée.
+
+Si la reprise s’interrompt avant le premier relais, le moniteur affiche le motif. Consulter `logs/runtime/startup.jsonl` pour retrouver le lancement par identifiant, l’état de la fenêtre, les panneaux rencontrés et les compteurs du moteur. Les anciens rapports de campagne peuvent dater d’un essai précédent.
 
 ## Disposition Windows et suivi des nids
 
