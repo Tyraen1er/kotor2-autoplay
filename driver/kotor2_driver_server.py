@@ -223,6 +223,16 @@ def check_desktop_access() -> dict[str, Any]:
     }
 
 
+def _encode_probe_images(res: dict[str, Any], *, include_after: bool) -> None:
+    """Réutiliser la capture exacte ayant servi à la mesure. Ancien client compatible."""
+    for name in ("comparison", "after"):
+        img = res.pop(f"{name}_image", None)
+        if img is not None and (name == "comparison" or include_after):
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            res[f"{name}_png_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _json_response(handler: BaseHTTPRequestHandler, code: int, payload: dict[str, Any]) -> None:
     # Un arrêt peut arriver pendant la dernière attente d'une requête déjà admise.
     if code == 200 and handler.command == "POST" and urlparse(handler.path).path in _INPUT_ROUTES and is_stop_requested():
@@ -688,10 +698,7 @@ class DriverHandler(BaseHTTPRequestHandler):
                     backend=str(body.get("backend", "scan")),
                     remote_url=None,
                 )
-                img = res.pop("comparison_image")
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                res["comparison_png_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+                _encode_probe_images(res, include_after=body.get("include_after") is True)
                 _json_response(self, 200, res)
                 return
 

@@ -138,6 +138,66 @@ def is_main_menu_image(img: Image.Image) -> bool:
     return hits >= 4
 
 
+def locate_popup_ok_1024(img: Image.Image | None) -> tuple[int, int] | None:
+    """Localise en repère 1024x768 le centre (x, y) d'un bouton unique [ OK ] centré de popup KotOR 2.
+
+    Couvre à la fois les notifications HUD courtes d'une ligne (« NOUVELLE ENTRÉE DANS LE JOURNAL »,
+    y ~ 400, bordure cyan) et les fenêtres didacticielles multi-lignes (y ~ 440..580, bordure blanche ou cyan),
+    tout en rejetant les boîtes de confirmation à deux boutons côte à côte ([ OK ] / [ ANNULER ]).
+    """
+    if img is None:
+        return None
+    rgb = img.convert("RGB")
+    if rgb.width < 320 or rgb.height < 240:
+        return None
+    if rgb.size != (1024, 768):
+        rgb = rgb.resize((1024, 768))
+    if is_main_menu_image(rgb):
+        return None
+    px = rgb.load()
+
+    def _is_border_px(r: int, g: int, b: int) -> bool:
+        return (r > 175 and g > 175 and b > 165) or (g > 105 and g > r * 1.5 and b > 75)
+
+    horiz_rows: list[int] = []
+    for y in range(320, 630):
+        in_cnt = sum(1 for x in range(445, 575) if _is_border_px(*px[x, y]))
+        if in_cnt < 85:
+            continue
+        # Exclut le cadre extérieur de la boîte ainsi que les boîtes à 2 boutons ([ OK ] + [ ANNULER ])
+        out_cnt = sum(1 for x in (*range(395, 432), *range(588, 625)) if _is_border_px(*px[x, y]))
+        if out_cnt <= 8:
+            horiz_rows.append(y)
+    if len(horiz_rows) < 2:
+        return None
+
+    bands: list[list[int]] = []
+    for y in horiz_rows:
+        if bands and y - bands[-1][-1] <= 3:
+            bands[-1].append(y)
+        else:
+            bands.append([y])
+
+    for i in range(len(bands)):
+        for j in range(i + 1, len(bands)):
+            y_top = bands[i][-1]
+            y_bot = bands[j][0]
+            h = y_bot - y_top
+            if 18 <= h <= 36:
+                ymid = (y_top + y_bot) // 2
+                left_ok = any(_is_border_px(*px[x, ymid]) for x in range(435, 466))
+                right_ok = any(_is_border_px(*px[x, ymid]) for x in range(555, 589))
+                if left_ok and right_ok:
+                    xs = [
+                        x
+                        for x in range(435, 589)
+                        if _is_border_px(*px[x, y_top]) or _is_border_px(*px[x, y_bot])
+                    ]
+                    xmid = (min(xs) + max(xs)) // 2 if xs else 510
+                    return (xmid, ymid)
+    return None
+
+
 def _has_letterbox_bars(img: Image.Image) -> bool:
     """Détecte les bandes noires horizontales (haut/bas) caractéristiques des dialogues/cinématiques."""
     gray = img.convert("L")
@@ -151,6 +211,24 @@ def _has_letterbox_bars(img: Image.Image) -> bool:
     return top_mean < 12.0 and bot_mean < 12.0 and mid_mean > 14.0
 
 
+def _is_terminal_image(img: Image.Image) -> bool:
+    """La console fige parfois le dernier relevé du HUD, même avant son expiration."""
+    # Deux cadres cyan sur fond noir, texte en haut et réponses au milieu.
+    # Vérifier les quatre bords longs et l'espace entre eux, sans lire les choix.
+    small = img.resize((256, 192), Image.Resampling.BOX).convert("RGB")
+    pixels = small.load()
+    xs = range(46, 210, 8)
+
+    def cyan(x, y):
+        r, g, b = pixels[x, y]
+        return b >= 100 and g >= r + 35 and b >= g + 10
+
+    for y in (20, 73, 84, 137):
+        if not any(sum(cyan(x, row) for x in xs) >= 17 for row in range(y - 1, y + 2)):
+            return False
+    return all(sum(max(pixels[x, y]) < 45 for x in xs) >= 17 for y in (70, 78, 135))
+
+
 def detect_ui_mode(gs: dict[str, Any] | None, img: Image.Image | None = None) -> str:
     """Distingue le mode d'interface actif de KotOR 2.
 
@@ -159,11 +237,16 @@ def detect_ui_mode(gs: dict[str, Any] | None, img: Image.Image | None = None) ->
       - "LOADING"
       - "DIALOGUE_OR_CUTSCENE"
       - "CHARGEN"
+      - "TERMINAL"
       - "HUD_INGAME"
       - "MODAL_GUI"
     """
     letterbox = _has_letterbox_bars(img) if img is not None else False
     main_menu_img = is_main_menu_image(img) if img is not None else False
+
+    if (img is not None and gs and gs.get("ingame") and not main_menu_img
+            and not (gs.get("fresh") and gs.get("dlg_active")) and _is_terminal_image(img)):
+        return "TERMINAL"
 
     if gs is None or not gs.get("fresh"):
         if gs is not None and gs.get("ingame") is True:
@@ -440,12 +523,15 @@ def probe_key(
     if remote_url:
         r = requests.post(
             f"{remote_url}/probe",
-            json={"key": key, "hold": hold, "settle": settle_s, "backend": backend},
+            json={"key": key, "hold": hold, "settle": settle_s, "backend": backend, "include_after": True},
             timeout=30.0,
         )
         r.raise_for_status()
         res = r.json()
-        res["comparison_image"] = Image.open(io.BytesIO(base64.b64decode(res.pop("comparison_png_b64")))).convert("RGB")
+        for key_name in ("comparison", "after"):
+            data = res.pop(f"{key_name}_png_b64", None)
+            if data:
+                res[f"{key_name}_image"] = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
         return res
     before_idle = drv.do_capture(focus=False, remote_url=None)
     if not drv.interruptible_sleep(NOISE_SAMPLE_S):
@@ -463,5 +549,6 @@ def probe_key(
         "key": key,
         "change": change,
         "comparison_image": build_probe_comparison(before, after, key, change),
+        "after_image": after,
         "game_state": drv.read_game_state(),
     }

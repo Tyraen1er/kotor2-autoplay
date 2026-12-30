@@ -12,6 +12,7 @@ from typing import Any, Callable
 sys.dont_write_bytecode = True
 
 from core.basalt_manager import _encode_image_file
+from core import expertise
 from core.handoff import HandoffReport
 from core.paths import NESTS_DIR
 
@@ -146,7 +147,7 @@ def run_specialist_turn(
     dry_run: bool = False,
 ) -> HandoffReport:
     """Execute a bounded tool-calling specialist turn (KV-cache multi-turn) and return a HandoffReport to Resolveur."""
-    system_prompt = load_nest_prompt(nest_name)
+    system_prompt = load_nest_prompt(nest_name) + expertise.guide(nest_name)
     try:
         tools = load_nest_tools(nest_name)
     except FileNotFoundError:
@@ -163,6 +164,7 @@ def run_specialist_turn(
     valid_shot: str | None = None
     if (
         not dry_run
+        and input_report.data.get("needs_image") is True
         and not has_full_v3_dlg_text
         and input_report.screenshot_path
         and Path(input_report.screenshot_path).is_file()
@@ -172,10 +174,8 @@ def run_specialist_turn(
     initial_prompt = "\n".join(
         [
             f"Nid specialiste actif : {nest_name}",
-            f"Session : {session_id} | Incident : {input_report.incident_id or '-'}",
-            f"Question du Resolveur : {input_report.question or input_report.reason or input_report.summary_md}",
-            f"Contexte etat jeu : {json.dumps(input_report.game_state, ensure_ascii=False)}",
-            f"Donnees additionnelles : {json.dumps(input_report.data, ensure_ascii=False)}",
+            f"Question du Resolveur : {expertise.short(input_report.question, 420)}",
+            f"Faits utiles : {expertise.compact(expertise.facts(nest_name, input_report.game_state), 1800)}",
             "",
             "Outils disponibles :",
             tool_catalog,
@@ -183,7 +183,8 @@ def run_specialist_turn(
             "Reponds en JSON pur soit pour appeler un outil "
             '{"thought": "...", "call_tool": "<nom>", "args": {...}} '
             "soit pour rendre ta reponse finale "
-            '{"thought": "...", "diagnosis": "...", "recommendation": "...", "actions_for_player": [...]}.',
+            '{"diagnosis": "...", "recommendation": "...", "actions_for_player": [...]}, '
+            "ou OUT_OF_SCOPE selon ta fiche.",
         ]
     )
 
@@ -208,12 +209,12 @@ def run_specialist_turn(
             last_entry = tool_history[-1]
             followup_lines = [
                 f"Resultat de l'outil `{last_entry['call_tool']}` (tour {last_entry['turn']}) :",
-                json.dumps(last_entry["result"], ensure_ascii=False, indent=2),
+                expertise.compact(last_entry["result"]),
             ]
             if force_final:
                 followup_lines.append(
                     "\nLimite d'appels d'outils atteinte. Reponds OBLIGATOIREMENT en JSON final "
-                    'avec les cles {"thought", "diagnosis", "recommendation", "actions_for_player"}.'
+                    'avec les cles {"diagnosis", "recommendation", "actions_for_player"} ou OUT_OF_SCOPE.'
                 )
             else:
                 followup_lines.append(
@@ -244,7 +245,11 @@ def run_specialist_turn(
                 "actions_for_player": [],
             }
             break
-        messages.append({"role": "assistant", "content": json.dumps(response, ensure_ascii=False)})
+        if expertise.declined(response):
+            report = expertise.refusal(nest_name, response, input_report, session_id, next_seq)
+            report.data["tool_calls"] = tool_history
+            return report
+        messages.append({"role": "assistant", "content": expertise.compact(response, 1000)})
 
         call_tool = response.get("call_tool")
         if call_tool and not force_final:

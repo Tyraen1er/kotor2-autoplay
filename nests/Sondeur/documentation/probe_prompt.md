@@ -34,3 +34,7 @@ Format de sortie : UNIQUEMENT un objet JSON valide, sans texte autour :
 - `next_key` : la prochaine touche à tester, ou `null` si tu en as fini.
 - `done` : `true` quand tu sais comment atteindre l'objectif ; mets alors dans `thought` la marche à
   suivre, touche par touche, pour y parvenir.
+
+Si les derniers essais expliquent ensemble un mouvement utile et reproductible sur ce même menu, tu peux ajouter au JSON final avec done=true
+"procedure": {"keys":["down","tab"], "effect":"déplace le focus vers la liste suivante"}
+Recopie exactement les 1 à 3 dernières touches testées avec effet visible dans leur ordre réel. Seules les flèches et tab sont admises. Ignore les écrans de sauvegarde, chargement, suppression ou sortie.

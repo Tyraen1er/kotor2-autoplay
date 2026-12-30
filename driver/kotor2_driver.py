@@ -105,6 +105,7 @@ from driver._vision_ui import (  # noqa: E402, F401
     crop_image_region,
     detect_ui_mode,
     is_main_menu_image,
+    locate_popup_ok_1024,
     probe_key,
     scan_list_titles,
     screen_change,
@@ -113,6 +114,7 @@ from driver._telemetry import (  # noqa: E402, F401
     COMBAT_LOG,
     FEEDBACK_LOG,
     GAME_STATE_FILE,
+    MENU_STATE_FILE,
     STATE_FILE,
     _generic_log_diff,
     _generic_log_mark,
@@ -131,6 +133,7 @@ from driver._telemetry import (  # noqa: E402, F401
     log_mark,
     mark_all_logs,
     read_game_state,
+    read_menu_state,
 )
 from driver._macros_nav import (  # noqa: E402, F401
     EQUIP_LIST_ROWS_Y_1024,

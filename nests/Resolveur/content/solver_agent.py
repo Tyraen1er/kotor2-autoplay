@@ -15,6 +15,9 @@ PROJECT_ROOT = NEST_DIR.parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core import expertise
+from core.paths import STOP_REQUEST_PATH
+from core.perception import report_state
 from core.handoff import HandoffReport, list_incident_reports  # noqa: E402
 from core.tactics_memory import TacticsMemory, _extract_tokens  # noqa: E402
 
@@ -71,7 +74,7 @@ def motif_repetition(session_id: str, reason: str, module: str = "") -> tuple[in
     count = 0
     try:
         for rep in list_incident_reports(session_id, "", from_nests={"Joueur"}):
-            if rep.status != "ESCALATE":
+            if rep.status not in ("ESCALATE", "OBJECTIVE_BLOCKED"):
                 continue
             if mod_filter:
                 rep_mod = str((rep.game_state or {}).get("module") or "").strip().lower()
@@ -163,6 +166,96 @@ def _call_backend_json(
     return json.loads(str(res))
 
 
+def _plan_turn(backend, incoming, session_id, seq, consulted, quota, dry_run, plan):
+    """Réduire le contexte au plan, à l'observation courante et aux conclusions de l'incident."""
+    if isinstance(incoming, dict):
+        incoming = HandoffReport.from_dict(incoming)
+    origin = incoming
+    if incoming.from_nest in CONSULTABLE_NESTS:
+        previous = list_incident_reports(session_id, incoming.incident_id, from_nests={"Joueur"})
+        if previous:
+            origin = previous[-1]
+        if not any(_get_field(r, "from_nest") == incoming.from_nest for r in consulted):
+            consulted.append(incoming)
+    elif plan.accept(incoming):
+        return plan.assign(session_id, seq, incoming, automatic=True)
+    elif incoming.data.get("reset_plan"):
+        # Retrouver la situation chargée avant toute décision, sans utiliser l'ancienne capture.
+        return HandoffReport(session_id=session_id, seq=seq, from_nest="Resolveur", to_nest="Joueur",
+                             status="OBSERVE", summary_md="Relire la sauvegarde et la carte.")
+
+    def stop(message, status="BLOCKED"):
+        return HandoffReport(session_id=session_id, seq=seq, from_nest="Resolveur", to_nest="Organisateur",
+                             incident_id=origin.incident_id, status=status, reason=message, summary_md=message,
+                             game_state=origin.game_state, screenshot_path=origin.screenshot_path)
+
+    mode = origin.data.get("ui_mode", "")
+    gs = origin.game_state
+    if origin.status == "OBJECTIVE_BLOCKED":
+        repeats, _ = motif_repetition(session_id, origin.reason, module=gs.get("module", ""))
+        if repeats >= MAX_REPEATS_BEFORE_HUMAN:
+            return stop(f"Même blocage signalé {repeats} fois. {origin.reason}")
+
+    visited = {_get_field(r, "from_nest") for r in consulted}
+    remaining = max(0, quota - len(consulted))
+    rerouted = expertise.redirect(incoming, origin, visited, remaining, session_id, seq)
+    if rerouted:
+        return rerouted
+
+    available = [n for n in CONSULTABLE_NESTS if remaining and expertise.allowed(n, mode, visited)]
+    system = PROMPT_PATH.with_name("planification.md").read_text(encoding="utf-8")
+    fields = ("module", "fresh", "x", "y", "combat", "hp", "max_hp", "pause_mask", "target_name",
+              "target_valid", "dlg_active", "dlg_speaker", "dlg_text", "dlg_replies", "quest_revision")
+    facts = {k: gs[k] for k in fields if gs.get(k) is not None}
+    prompt = "\n".join([
+        plan.brief(),
+        f"{origin.status} | {mode} | vérifié={origin.data.get('verified', False)} | {origin.reason[:350]}",
+        expertise.compact(facts, 1500),
+        str(origin.data.get("review") or "")[:180],
+        str(origin.data.get("feedback") or "")[-360:],
+        str(origin.data.get("map") or "")[:1050],
+        str(origin.data.get("campaign_brief") or "")[:1300],
+        f"Consultations restantes {remaining}. Disponibles {', '.join(available) or 'aucun'}",
+        _format_consulted_synthesis(consulted),
+    ])
+    suggestion = origin.data.get("suggested_nest")
+    if suggestion in available:
+        prompt += f"\nSuggestion du Joueur à vérifier : {suggestion}"
+    needs_image = (mode not in ("HUD_INGAME", "LOADING") or origin.status == "OBJECTIVE_BLOCKED"
+                   or (origin.status == "OBJECTIVE_REACHED" and not origin.data.get("verified")))
+    image_path = origin.screenshot_path if needs_image and not dry_run else ""
+    if gs.get("fresh") and gs.get("dlg_active") and gs.get("dlg_replies"):
+        image_path = ""
+    for attempt in range(2):
+        if STOP_REQUEST_PATH.is_file():
+            return stop("Arrêt demandé", "STOPPED_BY_USER")
+        try:
+            choice = _call_backend_json(backend, system, prompt, image_path=image_path)
+        except Exception as exc:
+            return stop(f"Erreur de planification du Résolveur. {exc}", "BACKEND_ERROR")
+        if STOP_REQUEST_PATH.is_file():
+            return stop("Arrêt demandé", "STOPPED_BY_USER")
+        try:
+            decision = choice.get("decision")
+            if decision == "consult_nest":
+                name = choice.get("nest")
+                question = expertise.short(choice.get("question"), 420)
+                if name not in available or not question:
+                    raise ValueError("Consultation hors quota, répétée, interdite ou sans question")
+                return expertise.consultation(origin, name, question, session_id, seq,
+                                              visual=choice.get("needs_image") is True)
+            if decision == "escalate_human":
+                return stop(expertise.short(choice.get("summary"), 360) or "Impasse à examiner")
+            if decision != "plan":
+                raise ValueError("Répondre par plan, consult_nest ou escalate_human")
+            plan.apply(choice, origin)
+            return plan.assign(session_id, seq, origin, choice.get("directive", ""))
+        except ValueError as exc:
+            if attempt:
+                return stop(f"Plan invalide après correction. {exc}")
+            prompt += f"\nCorrection demandée. {exc}. Respecte le schéma de sortie."
+
+
 def run_solver_turn(
     backend: Any,
     input_report: HandoffReport | dict[str, Any],
@@ -172,10 +265,14 @@ def run_solver_turn(
     max_consultations: int = 3,
     dry_run: bool = False,
     tactics_memory: TacticsMemory | None = None,
+    plan=None,
 ) -> HandoffReport:
     """Diagnostique un incident et décide CONSULT, RESUME (<=12 lignes) ou HUMAN_ESCALATE."""
-    system_prompt = _load_system_prompt()
     consulted = list(consulted_reports or [])
+    if plan is not None:
+        return _plan_turn(backend, input_report, session_id, next_seq, consulted,
+                          int(max_consultations), dry_run, plan)
+    system_prompt = _load_system_prompt()
     mem_store = tactics_memory or TacticsMemory()
 
     incident_id = str(_get_field(input_report, "incident_id", "") or f"{session_id}-inc-{next_seq:04d}")
@@ -198,6 +295,7 @@ def run_solver_turn(
     # Retour d'un specialiste ou du Sondeur : restaurer le motif, le resume et le contexte de l'escalade d'origine du Joueur
     # pour que TacticsMemory, motif_repetition et le prompt restent indexes sur le vrai blocage.
     sondeur_knowledge = ""
+    origin = None
     if input_from == "Sondeur":
         sondeur_knowledge = str(_get_field(input_report, "directive", "") or "").strip()
     if input_from in CONSULTABLE_NESTS:
@@ -219,6 +317,12 @@ def run_solver_turn(
             if not game_state.get("module") and (origin.game_state or {}).get("module"):
                 game_state["module"] = (origin.game_state or {})["module"]
 
+    if _get_field(input_report, "status", "") == "OUT_OF_SCOPE":
+        incoming = HandoffReport.from_dict(input_report) if isinstance(input_report, dict) else input_report
+        visited = {_get_field(r, "from_nest") for r in consulted}
+        reroute = expertise.redirect(incoming, origin or incoming, visited, remaining_consults, session_id, next_seq)
+        if reroute:
+            return reroute
     cur_module = str(game_state.get("module") or "")
     past_tactics = mem_store.query_similar(cur_module, reason, summary_md=summary_md, limit=3)
     tactics_block = TacticsMemory.format_for_prompt(past_tactics)
@@ -251,8 +355,11 @@ def run_solver_turn(
         f"INCIDENT : {incident_id} | CONSULTATIONS EFFECTUÉES : {len(consulted)}/{max_consultations} (restantes={remaining_consults})",
         f"RAISON D'ESCALADE : {reason}",
         f"RÉSUMÉ JOUEUR :\n{summary_md}" if summary_md else "RÉSUMÉ JOUEUR : (vide)",
-        f"GAME_STATE :\n{json.dumps(game_state, ensure_ascii=False)}",
+        f"GAME_STATE :\n{json.dumps(report_state(game_state), ensure_ascii=False)}",
     ]
+    if input_data.get("campaign_brief"):
+        prompt_parts.append("MÉMOIRE DE CAMPAGNE (effets observés et tentatives)\n"
+                            + str(input_data["campaign_brief"])[:1900])
     if v3_dlg_section:
         prompt_parts.append(v3_dlg_section)
     if ui_mode:
@@ -317,8 +424,33 @@ def run_solver_turn(
             )
 
     # 1. Consultation d'un spécialiste ou du Sondeur
+    sondeur_already_consulted = any(
+        str(_get_field(rep, "from_nest", "") or "") == "Sondeur" for rep in consulted
+    )
+    if decision == "consult_nest" and nest == "Sondeur" and (ui_mode == "HUD_INGAME" or sondeur_already_consulted):
+        if ui_mode == "HUD_INGAME":
+            hud_dir = (
+                'Utilise `macro` `{"name": "dismiss_popup"}` si une notification centrée `[ OK ]` recouvre le HUD '
+                "(ne jamais appuyer sur Échap sur le HUD).\n"
+                "Sinon, vérifie la cible ou déplace-toi avec `navigate` / `step`."
+            )
+            return HandoffReport(
+                session_id=session_id,
+                seq=next_seq,
+                from_nest="Resolveur",
+                to_nest="Joueur",
+                incident_id=incident_id,
+                status="RESUME",
+                directive=_truncate_directive(hud_dir, MAX_DIRECTIVE_LINES),
+                directive_ttl_steps=3,
+                summary_md=f"Consultation Sondeur refusée en HUD_INGAME (clavier inadapté aux notifications HUD). {thought}".strip(),
+                game_state=game_state,
+            )
+        decision = "resume_player"
+
     if decision == "consult_nest":
-        if len(consulted) < int(max_consultations) and nest in CONSULTABLE_NESTS:
+        declined = {_get_field(r, "from_nest") for r in consulted if _get_field(r, "status") == "OUT_OF_SCOPE"}
+        if len(consulted) < int(max_consultations) and nest in CONSULTABLE_NESTS and nest not in declined:
             question = str(decision_payload.get("question") or f"Analyser l'incident : {reason}").strip()
             c_reason = str(decision_payload.get("reason") or reason or thought).strip()
             if nest == "Sondeur":
@@ -335,6 +467,7 @@ def run_solver_turn(
                 reason=c_reason,
                 game_state=game_state,
                 screenshot_path=screenshot_path,
+                data={"needs_image": decision_payload.get("needs_image") is True, "ui_mode": ui_mode},
                 summary_md=(f"{forced_note} " if forced_note else "") + (thought or f"Consultation de {nest} pour l'incident {incident_id}."),
             )
         # Fallback propre si max_consultations atteint ou nid inconnu -> resume_player
@@ -342,8 +475,9 @@ def run_solver_turn(
             f"Limite de consultations atteinte ({len(consulted)}/{max_consultations}) ou nid invalide ({nest!r}).",
             "Reprendre prudemment avec la dernière stratégie connue.",
         ]
-        if consulted:
-            last_sum = str(_get_field(consulted[-1], "summary_md", "")).strip()
+        useful = [r for r in consulted if _get_field(r, "status") != "OUT_OF_SCOPE"]
+        if useful:
+            last_sum = str(_get_field(useful[-1], "summary_md", "")).strip()
             if last_sum:
                 fallback_lines.append(last_sum[:240])
         directive = _truncate_directive("\n".join(fallback_lines), MAX_DIRECTIVE_LINES)
@@ -397,6 +531,7 @@ def run_solver_turn(
     summary_out = str(decision_payload.get("summary") or thought or "Directive émise pour le Joueur.").strip()
 
     # Memoriser les directives validees par au moins une consultation de specialiste (hors dry_run sans module)
+    consulted = [r for r in consulted if _get_field(r, "status") != "OUT_OF_SCOPE"]
     if consulted and (not dry_run or cur_module):
         specs_used = [str(_get_field(r, "from_nest", "")) for r in consulted if _get_field(r, "from_nest", "")]
         try:

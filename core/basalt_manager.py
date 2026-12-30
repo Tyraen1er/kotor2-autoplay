@@ -32,6 +32,11 @@ from core.paths import (
     ensure_runtime_dirs,
 )
 
+# Le plafond de génération couvre la réflexion et le JSON final.
+PLAYER_MAX_TOKENS = 4096
+SPECIALIST_MAX_TOKENS = 8192
+VISION_MAX_WIDTH = 1024
+
 STILL_ACTIVE = 259
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _BASALT_PID_FILE = RUNTIME_DIR / "basalt_server.pid"
@@ -330,25 +335,22 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
 def _encode_image_file(
     image_path: str | Path,
-    max_width: int = 1024,
-    prefer_jpeg: bool = True,
+    max_width: int = VISION_MAX_WIDTH,
+    prefer_jpeg: bool = False,
     jpeg_quality: int = 88,
 ) -> tuple[str, str]:
     path = Path(image_path)
-    if prefer_jpeg:
-        try:
-            import io
-            from PIL import Image as PILImage
+    try:
+        from PIL import Image as PILImage
 
-            img = PILImage.open(path).convert("RGB")
-            if max_width > 0 and img.width > max_width:
-                new_h = max(1, int(round(img.height * (max_width / float(img.width)))))
-                img = img.resize((max_width, new_h), PILImage.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
-            return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
-        except Exception:
-            pass
+        with PILImage.open(path) as img:
+            mime, encoded = encode_pil_image_b64(
+                img, max_width=max_width, fmt="JPEG" if prefer_jpeg else "PNG", quality=jpeg_quality,
+            )
+        if mime and encoded:
+            return mime, encoded
+    except (ImportError, OSError):
+        pass
     mime, _ = mimetypes.guess_type(str(path))
     if not mime or not mime.startswith("image/"):
         mime = "image/png"
@@ -359,11 +361,11 @@ def _encode_image_file(
 def encode_pil_image_b64(
     image: Any,
     *,
-    max_width: int = 512,
-    fmt: str = "JPEG",
+    max_width: int = VISION_MAX_WIDTH,
+    fmt: str = "PNG",
     quality: int = 85,
 ) -> tuple[str, str] | tuple[None, None]:
-    """Resize and compress a PIL image to (mime, base64_str) for low-latency Vision calls."""
+    """Conserver les petits textes de l’interface en PNG à la résolution de référence."""
     if image is None:
         return None, None
     try:
@@ -375,7 +377,7 @@ def encode_pil_image_b64(
             new_h = max(1, int(round(work_img.height * (max_width / float(work_img.width)))))
             work_img = work_img.resize((max_width, new_h), PILImage.Resampling.LANCZOS)
         buf = io.BytesIO()
-        target_fmt = (fmt or "JPEG").upper()
+        target_fmt = (fmt or "PNG").upper()
         if target_fmt in ("JPG", "JPEG"):
             work_img.save(buf, format="JPEG", quality=int(quality), optimize=True)
             mime = "image/jpeg"
@@ -387,6 +389,32 @@ def encode_pil_image_b64(
         return None, None
 
 
+def _counters() -> dict:
+    try:
+        j = json.loads(BASALT_CONFIG_PATH.with_suffix(".totals.json").read_text(encoding="utf-8-sig"))
+        return {k: j[k] for k in ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms")
+                if type(j[k]) in (int, float)}
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def _profile(before: dict, response: dict, start: float, vision: bool) -> dict:
+    stats = {"wall_s": round(time.monotonic() - start, 3), "vision": vision}
+    usage = response.get("usage")
+    if isinstance(usage, dict):
+        for k in ("prompt_tokens", "completion_tokens"):
+            if type(usage.get(k)) is int:
+                stats[k] = usage[k]
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+            stats["cached_tokens"] = details["cached_tokens"]
+    after = _counters()
+    if (before and before.keys() == after.keys() and after.get("requests", 0) - before.get("requests", 0) == 1
+            and all(after[k] >= before[k] for k in before)):
+        stats.update({k: round(after[k] - before[k], 2) for k in before if k != "requests"})
+    return stats
+
+
 class BasaltHTTPBackend:
     """OpenAI-compatible HTTP client for the local Basalt inference server."""
 
@@ -394,7 +422,7 @@ class BasaltHTTPBackend:
         self,
         base_url: str = BASALT_URL,
         model: str | None = None,
-        timeout_s: float = 240.0,
+        timeout_s: float = 1800.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -456,15 +484,15 @@ class BasaltHTTPBackend:
         effective_max_tokens = (
             int(max_tokens)
             if max_tokens is not None
-            else (768 if agent_name == "Joueur" else 1024)
+            else (PLAYER_MAX_TOKENS if agent_name == "Joueur" else SPECIALIST_MAX_TOKENS)
         )
-        effective_effort = reasoning_effort if reasoning_effort is not None else "low"
+        effective_effort = reasoning_effort if reasoning_effort is not None else "max"
 
         last_exc: Exception | None = None
         for attempt in range(2):
             attempt_max_tokens = (
-                min(2048, effective_max_tokens + 512)
-                if (attempt > 0 and isinstance(last_exc, ValueError))
+                effective_max_tokens + 512
+                if (attempt > 0 and max_tokens is None and isinstance(last_exc, ValueError))
                 else effective_max_tokens
             )
             payload: dict[str, Any] = {
@@ -477,17 +505,28 @@ class BasaltHTTPBackend:
                 payload["model"] = self.model
 
             try:
-                resp = self._session.post(
-                    f"{self.base_url}/v1/chat/completions",
-                    json=payload,
-                    timeout=self.timeout_s,
-                )
+                before = _counters()
+                start = time.monotonic()
+                tracked = os.environ.get("KOTOR2_MONITOR")
+                if tracked:
+                    from core.live_state import mark_request
+                    mark_request(agent_name, True)
+                try:
+                    resp = self._session.post(
+                        f"{self.base_url}/v1/chat/completions",
+                        json=payload,
+                        timeout=self.timeout_s,
+                    )
+                finally:
+                    if tracked:
+                        mark_request(agent_name, False)
                 if resp.status_code >= 500 and attempt == 0:
                     last_exc = requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
                     time.sleep(1.5)
                     continue
                 resp.raise_for_status()
                 data = resp.json()
+                self.last_profile = _profile(before, data, start, bool(encoded_b64))
                 choices = data.get("choices") or []
                 if not choices:
                     raise ValueError(f"Basalt returned empty choices: {data}")

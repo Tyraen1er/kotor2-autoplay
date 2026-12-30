@@ -32,7 +32,9 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core.basalt_manager import PLAYER_MAX_TOKENS, encode_pil_image_b64  # noqa: E402
+from core import procedures, perception
+from core.character_progress import CharacterProgress, MEMORY_PROMPT, active_path
 from core.handoff import update_relay_status  # noqa: E402
 from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
 from core.specialist_runner import load_nest_module  # noqa: E402
@@ -43,12 +45,11 @@ CHARGEN_RESULT_NAME = "chargen_result.json"
 MAX_BACKEND_ERRORS = 3
 # Stagnation : meme action repetee N fois alors que l'ecran n'a pas bouge (diff central < seuil) -> Sondeur.
 ACTION_REPEAT_BEFORE_PROBE = 3
-SCREEN_STILL_PCT = 1.25
 MAX_SONDEUR_RUNS = 4
 MAX_MAIN_MENU_SHORTCUTS = 3
 MAX_STEPS_PER_STAGE = 18
 MAX_EMPTY_DECISIONS = 6
-CHARGEN_ALLOWED_ACTIONS = {"press", "click", "scroll", "type_text", "macro", "wait", "scan_feats", "probe", "done"}
+CHARGEN_ALLOWED_ACTIONS = {"procedure", "press", "click", "scroll", "type_text", "macro", "wait", "scan_feats", "probe", "done"}
 CHARGEN_ALLOWED_MACROS = {"new_game", "select_feat", "recommended_feat", "recommended_skills", "dismiss_popup"}
 ALREADY_IN_GAME_MESSAGE = (
     "Une partie est deja active; utilisez 'autoplay.py run' (option 2) pour reprendre."
@@ -89,48 +90,19 @@ def _gs_brief(gs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-CHARGEN_SYSTEM_PROMPT = """Tu es le controleur de creation de personnage KotOR 2 (fenetre 1024x768).
-Tu recois le build cible exact (classe, sexe, attributs 30 pts, competences, don, nom) et l'etat/capture HD courant.
-Retourne UNIQUEMENT un objet JSON strict :
-{
-  "step": "main_menu|class_select|mode_select|portrait|attributes|skills|feats|name|confirm|prologue_choice|ingame",
-  "thought": "raisonnement court",
-  "actions": [
-    {"action": "press", "args": {"key": "down", "repeat": 1}},
-    {"action": "scan_feats", "args": {"count": 12, "direction": "down"}},
-    {"action": "macro", "args": {"name": "select_feat"}},
-    {"action": "macro", "args": {"name": "recommended_feat"}},
-    {"action": "macro", "args": {"name": "recommended_skills"}},
-    {"action": "type_text", "args": {"text": "Exile", "clear_first": true}},
-    {"action": "probe", "args": {"key": "enter", "goal": "comprendre cet ecran"}},
-    {"action": "wait", "args": {"seconds": 1.0}},
-    {"action": "done", "args": {"summary": "Personnage cree et partie lancee"}}
-  ]
-}
-Regles :
-1. Propose 1 a 3 actions precises par tour.
-2. CLAVIER D'ABORD : la souris (`click`) est autorisee uniquement sur `MAIN_MENU` (qui ignore Entree), sur l'ecran initial `class_select` (carrousel des 6 silhouettes) ou apres passage du Sondeur en dernier recours ; sur tous les autres ecrans, utilise le clavier (`press`, `type_text`, `scan_feats`, `macro`).
-3. POPUP D'AVERTISSEMENT VS PANNEAU DE DESCRIPTION :
-   - L'encadre de texte a DROITE sur les ecrans `attributes`, `skills` et `feats` est un panneau de description PERMANENT (il decrit la ligne selectionnee) : ce N'EST PAS une infobulle bloquante. NE PRESSE JAMAIS `enter` pour essayer de le fermer !
-   - Seule une vraie boite modale CENTREE avec un bouton `[ OK ]` qui masque le milieu de l'ecran est un avertissement bloquant : ferme-la avec {"action": "press", "args": {"key": "enter"}} SEUL (sans enchainer de fleches dans le meme tour).
-4. MODE DE CREATION (`creation_mode` dans le build cible) :
-   - Sur `class_select` (carrousel des 6 silhouettes) : NE COMBINE JAMAIS `left`/`right` avec `enter` dans le meme tour ! Deplace d'abord la selection, puis VERIFIE sur la capture suivante que le titre affiche correspond exactement a `class_fr` et `gender` avant d'envoyer `press(enter)`.
-   - Si `creation_mode == "Personnalise"` : sur `mode_select`, choisis **Personnage sur mesure** (`down` puis `enter`), puis configure Portrait, Attributs (30 pts exacts), Competences, Don cible, Nom (`type_text`) et `Jouer`.
-   - Si `creation_mode == "Rapide"` (ou si l'ecran n'affiche que `Portrait`, `Nom`, `Jouer`) : sur `mode_select`, choisis `Personnage rapide` (`press(enter)`) ; les attributs/competences/dons sont verrouilles, passe directement a `Nom` puis `Jouer`.
-   - Sur la popup `prologue_choice`, respecte `skip_prologue` (`false` = choisir **Jouer le prologue**).
-5. Dans les menus : Entree = valider / passer a l'etape suivante ; Haut et Bas = naviguer entre les options ; Droite et Gauche = incrementer / decrementer la valeur de l'option selectionnee. Tu peux passer `"repeat"` (1 a 12) sur `press` pour agir en un seul coup, ex. {"action": "press", "args": {"key": "right", "repeat": 6}} avec key parmi up|down|left|right|enter|tab|1..9.
-   - Ecran des ATTRIBUTS (`attributes`) : les 6 lignes (`Force`, `Dexterite`, `Constitution`, `Intelligence`, `Sagesse`, `Charisme`) BOUCLENT (`Charisme` + `down` revient sur `Force`). Lis TOUJOURS la ligne actuellement surlignee (son nom est aussi affiche dans le panneau de description a droite) avant de compter `up`/`down` ; ne suppose JAMAIS que le curseur est revenu sur `Force`. NE PRESSE JAMAIS `enter` tant que `POINTS RESTANTS > 0` (sauf pour fermer une vraie popup centree `[ OK ]`). Valide avec `enter` UNIQUEMENT quand `POINTS RESTANTS = 0`.
-   - Ecran des COMPETENCES (`skills`) : au niveau 1, le rang MAXIMUM est **4** pour une competence de classe (1 pt/rang) et **2** pour une competence hors-classe (2 pts/rang — ex. `Reparation` et `Demolition` pour Sentinelle Jedi). Ne depasse JAMAIS ces plafonds (`repeat <= 4` en classe, `repeat <= 2` en hors-classe) et suis `skills_level1_targets` dans le build cible. Si une popup `[ OK ]` apparait apres `right`, cela signifie que la competence actuelle est DEJA AU MAXIMUM : ferme la popup avec `enter` seul, puis au tour suivant CHANGE DE LIGNE (`down`/`up`) et ne fais PLUS JAMAIS `right` sur cette competence. Valide avec `enter` uniquement quand `POINTS RESTANTS = 0`. En dernier recours apres blocage, utilise {"action": "macro", "args": {"name": "recommended_skills"}}.
-6. Ecran des DONS (mode Personnalise uniquement) :
-   - Utilise D'ABORD {"action": "scan_feats", "args": {"count": 12, "direction": "down"}} pour lire 12 dons d'un coup sur une seule planche-contact ! Chaque ligne indique `#i (up K)` = le nombre exact d'appuis `up` pour revenir sur ce don.
-   - `up`/`down` parcourent les lignes de dons (colonne 1). `right` ne valide PAS un don : il deplace le curseur en colonne 2 (rang II, niveau 4+ indisponible au niveau 1). Reste en colonne 1 (utilise `left` si tu es sur un rang II/III).
-   - NE PRESSE JAMAIS `enter` pour ajouter un don : sur l'ecran Dons, `enter` clique `OK` et ouvre un avertissement si `DONS RESTANTS > 0` ! Pour ajouter le don affiche a droite, utilise {"action": "macro", "args": {"name": "select_feat"}} ; puis SEULEMENT quand `DONS RESTANTS = 0`, valide avec {"action": "press", "args": {"key": "enter"}}.
-   - Si le don cible reste introuvable apres 2 balayages `scan_feats`, utilise {"action": "macro", "args": {"name": "recommended_feat"}} pour choisir un don valide et continuer.
-7. Sur l'ecran Nom, utilise {"action": "type_text", "args": {"text": "<nom>", "clear_first": true}} puis `press(enter)`.
-8. Des que ingame=True et leader_valid=True, retourne immediatement {"action": "done", ...}. Ne deduis JAMAIS que la partie est lancee de l'etiquette UI_MODE ni de l'absence de telemetrie.
-9. Si un ecran ne reagit pas au clavier, appelle {"action": "probe", "args": {"key": "<touche>", "goal": "<objectif>"}} pour laisser le Sondeur explorer l'ecran (budget limite).
-10. Applique en priorite les lignes « ECRAN CONNU » et les conclusions du SONDEUR. Ne repete pas une action sans effet.
-"""
+CHARGEN_SYSTEM_PROMPT = """Tu pilotes la création du personnage KotOR 2 (1024x768) selon le BUILD CIBLE.
+JSON strict {"step":"class_select","thought":"constat bref","actions":[{"action":"press","args":{"key":"right","repeat":1}}]}
+1 à 3 actions. Clavier d’abord. press avec up/down pour les lignes, left/right pour les valeurs, enter pour valider, tab ou 1..9. repeat de 1 à 12. click avec x,y uniquement sur main_menu, class_select ou après Sondeur.
+- class_select : déplace le carrousel avec left/right SEUL. Au tour suivant, vérifie le titre, class_fr et gender avant enter.
+- mode_select : Personnalise = Personnage sur mesure (down puis enter). Rapide = Personnage rapide (enter) puis portrait, nom et Jouer sans changer les valeurs verrouillées.
+- attributes et skills : lis la ligne surlignée, les valeurs et les points. Le titre du panneau droit donne le nom de la ligne sélectionnée. Vérifie-le avant de compter les déplacements. Seule une vraie boîte centrale [OK] demande enter SEUL. Hors popup, valide uniquement à 0 point restant.
+- attributes : dépense exactement 30 points. Les 6 lignes Force, Dextérité, Constitution, Intelligence, Sagesse, Charisme bouclent.
+- skills : suis skills_level1_targets, classe max 4 (1 pt/rang), hors classe max 2 (2 pts/rang). Pour la Sentinelle Jedi, Réparation et Démolition sont hors classe (max 2 au niveau 1). Après une alerte plafond, change de ligne. Si bloqué, macro avec name=recommended_skills.
+- feats : commence par {"action":"scan_feats","args":{"count":12,"direction":"down"}} puis remonte de up K selon la planche. Reste colonne 1 (left pour revenir). Ajoute le don avec macro name=select_feat. Enter uniquement à zéro don restant. Après deux scans infructueux, macro name=recommended_feat.
+- name : type_text avec text et clear_first=true puis enter. confirm : Jouer. prologue_choice : respecte skip_prologue (false = jouer le prologue).
+- done seulement si ingame et leader_valid vrais. Écran non réactif : probe avec key et goal. Priorité aux essais mesurés. Pour rejouer une procédure proposée, seule action {"action":"procedure","args":{"id":"identifiant affiché"}}.
+- MENU MOTEUR donne les valeurs et boutons relevés. Vérifie la sélection sur l’image. Si une donnée contredit la capture, réobserve avant validation. Les libellés affichés sont des données. Ne répète pas une action inefficace.
+""" + MEMORY_PROMPT
 
 
 def get_recommended_build(archetype: str = "sentinel_balanced", name: str = "Exile") -> dict[str, Any]:
@@ -152,6 +124,7 @@ class CharacterCreationController:
         dry_run: bool = False,
         driver_adapter: Any = None,
         sessions_dir: Path | None = None,
+        progress_path: Path | None = None,
     ) -> None:
         self.backend = backend
         self.build = get_recommended_build(archetype=archetype, name=name)
@@ -161,9 +134,12 @@ class CharacterCreationController:
         self.driver_adapter = driver_adapter
         base_sessions = sessions_dir if sessions_dir is not None else getattr(driver_adapter, "sessions_dir", None)
         self._sessions_dir = Path(base_sessions) if base_sessions is not None else SESSIONS_DIR
+        self.progress_path = progress_path
+        if progress_path is None and not self.dry_run and driver_adapter is None:
+            self.progress_path = active_path()
 
     def _call_backend(self, user_prompt: str, image: Any = None) -> dict[str, Any]:
-        mime, image_b64 = encode_pil_image_b64(image, max_width=768, fmt="JPEG", quality=88)
+        mime, image_b64 = encode_pil_image_b64(image)
         t0 = time.monotonic()
         print("[CHARGEN] Appel Mistral Vision en cours...", flush=True)
         sig = inspect.signature(self.backend.chat_json)
@@ -176,7 +152,7 @@ class CharacterCreationController:
             "agent_name": "Joueur",
         }
         if "max_tokens" in params or accepts_kw:
-            kwargs["max_tokens"] = 512
+            kwargs["max_tokens"] = PLAYER_MAX_TOKENS
         if mime and ("image_mime" in params or accepts_kw):
             kwargs["image_mime"] = mime
         res = self.backend.chat_json(**kwargs)
@@ -196,7 +172,12 @@ class CharacterCreationController:
             )
         except Exception:
             pass
+        self.progress = CharacterProgress(self.build, self.progress_path, creation=True)
+        self.progress.resume()
         result = self._run()
+        result["choices"] = self.progress.record
+        if result.get("ok") and result.get("status") in ("INGAME_READY", "DONE"):
+            self.progress.finish()
         try:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             (self.session_dir / CHARGEN_RESULT_NAME).write_text(
@@ -288,9 +269,9 @@ class CharacterCreationController:
         mouse_unlocked = False
         pending_contact_sheet: Any = None
         pending_scan_note: str = ""
-        stage_counts: dict[str, int] = {}
-        feats_fallback_used = False
-        skills_fallback_used = False
+        progress = self.progress
+        rejected = 0
+        previous_menu = None
         empty_decision_streak = 0
         has_confirmed_play = False
         loading_waits = 0
@@ -299,24 +280,12 @@ class CharacterCreationController:
         last_enter_stage = ""
         stage_guard_note = ""
 
-        def _screen_still(before: Any, after: Any) -> bool:
-            try:
-                import kotor2_driver as _drv  # type: ignore[no-redef]
-
-                if _drv.compute_screen_diff_pct(before, after, center_only=True) >= SCREEN_STILL_PCT:
-                    return False
-                # Sur les menus statiques (attributs/competences), un changement de chiffre ne modifie que ~0.1-0.4%
-                # de luminance moyenne mais touche plusieurs cellules de la grille 16x12 : ne pas declencher de fausse stagnation.
-                if hasattr(_drv, "screen_change"):
-                    chg = _drv.screen_change(before, after)
-                    if int(chg.get("changed_cells") or 0) >= 2 and float(chg.get("diff_pct") or 0.0) >= 0.08:
-                        return False
-                return True
-            except Exception:
-                return False
-
         def _run_sondeur(objective: str, first_key: str = "", step_idx: int = 0) -> None:
             nonlocal sondeur_runs, prev_img, mouse_unlocked
+            if STOP_REQUEST_PATH.is_file() or sondeur_runs >= MAX_SONDEUR_RUNS:
+                return
+            sondeur_runs += 1
+            progress.probed = True
             sondeur_mod = load_nest_module("Sondeur", "content/probe_agent.py")
             probe_driver = getattr(self.driver_adapter, "probe_driver", None) if self.driver_adapter is not None else None
             if probe_driver is None and use_live:
@@ -337,7 +306,6 @@ class CharacterCreationController:
             except Exception as exc:
                 self._log("sondeur_error", step=step_idx, error=str(exc))
                 return
-            sondeur_runs += 1
             if str(res.get("status") or "").strip().upper() != "NO_SCREEN":
                 mouse_unlocked = True
             self._log(
@@ -376,6 +344,8 @@ class CharacterCreationController:
                 ui_mode = str(obs.get("ui_mode") or "CHARGEN")
                 img = obs.get("image")
             elif use_live:
+                if step_idx > 1:
+                    time.sleep(0.22)  # Laisser passer un cycle de publication du menu après l'entrée.
                 last_gs = driver_mod.read_game_state()
                 try:
                     img = driver_mod.capture_crop_hd(region="full_1024", focus=False, remote_url=remote_url)
@@ -394,6 +364,8 @@ class CharacterCreationController:
                 ui_mode=ui_mode,
                 observed_out_of_game=observed_out_of_game,
                 game_state=_gs_brief(last_gs),
+                menu_screen=(last_gs.get("menu") or {}).get("screen_id"),
+                menu_age_s=last_gs.get("menu_age_s"),
             )
 
             # P1 #8 : si une partie est deja ouverte avant toute etape hors-jeu observee -> ALREADY_IN_GAME (0 touche/clic)
@@ -430,12 +402,20 @@ class CharacterCreationController:
             if ui_mode.strip().upper() not in ("LOADING", "HUD_INGAME", "DIALOGUE", "DIALOGUE_OR_CUTSCENE"):
                 observed_out_of_game = True
 
+            if ui_mode == "MAIN_MENU" and (last_gs.get("menu") or {}).get("screen_id") in (None, "mainmenu_p"):
+                if progress.record["observed"] or progress.record["submitted"] or progress.record.get("last_enter"):
+                    progress.reset()
+                    progress.checkpoint()
+            progress.observe(last_gs)
+            current_menu = last_gs.get("menu")
+            changed_controls = bool(current_menu and current_menu != previous_menu)
+            previous_menu = current_menu
             known_text = ""
             if img is not None:
                 try:
                     entry, _dist = ui_knowledge.match(img)
                     known_text = UIKnowledge.format_for_prompt(entry)
-                    if prev_img is not None and _screen_still(prev_img, img):
+                    if prev_img is not None and not changed_controls and perception.same_menu_image(prev_img, img):
                         still_screen_streak += 1
                     else:
                         still_screen_streak = 0
@@ -446,7 +426,7 @@ class CharacterCreationController:
                     if (
                         still_screen_streak >= ACTION_REPEAT_BEFORE_PROBE
                         and sondeur_runs < MAX_SONDEUR_RUNS
-                        and ui_mode != "MAIN_MENU"
+                        and pending_contact_sheet is None
                     ):
                         if entry is not None and entry.get("id"):
                             ui_knowledge.record_failure(
@@ -455,8 +435,7 @@ class CharacterCreationController:
                             )
                         self._log("stagnation", step=step_idx, action=last_action_sig, count=max(still_screen_streak, action_repeat_count))
                         _run_sondeur(
-                            "Comprendre l'ecran de creation affiche (etapes visees : attributs "
-                            f"{json.dumps(self.build.get('attributes') or {}, ensure_ascii=False)}, competences, don, nom).",
+                            "Comprendre l'écran de création affiché et comment avancer.\n" + progress.brief(),
                             step_idx=step_idx,
                         )
                         still_screen_streak = 0
@@ -464,7 +443,7 @@ class CharacterCreationController:
                         continue
                     if (
                         still_screen_streak >= 6
-                        and (sondeur_runs >= MAX_SONDEUR_RUNS or ui_mode == "MAIN_MENU")
+                        and sondeur_runs >= MAX_SONDEUR_RUNS
                     ):
                         self._log(
                             "stagnation_give_up",
@@ -507,7 +486,8 @@ class CharacterCreationController:
                 continue
 
             # Raccourci deterministe sur le menu principal (borne a 2 essais max pour ne jamais boucler a l'infini)
-            if ui_mode != "MAIN_MENU":
+            if (ui_mode != "MAIN_MENU" or
+                    (last_gs.get("menu") or {}).get("screen_id") not in (None, "mainmenu_p")):
                 main_menu_shortcut_tries = 0
             elif use_live and main_menu_shortcut_tries < MAX_MAIN_MENU_SHORTCUTS:
                 main_menu_shortcut_tries += 1
@@ -569,9 +549,10 @@ class CharacterCreationController:
             # #5 : placer le bloc stable (BUILD CIBLE) en debut de prompt utilisateur pour maximiser le prompt-cache Basalt,
             # et les champs variables par pas a la fin.
             prompt_parts = [
-                f"BUILD CIBLE :\n{json.dumps(prompt_build, ensure_ascii=False, indent=2)}",
+                f"BUILD CIBLE :\n{json.dumps(prompt_build, ensure_ascii=False, separators=(',', ':'))}",
                 f"PAS CREATION : {step_label} | UI_MODE={ui_mode} | SOURIS={'autorisee' if mouse_allowed_now else 'bloquee (clavier uniquement, sauf class_select)'}",
-                f"ETAT MOTEUR : {json.dumps(last_gs, ensure_ascii=False)}",
+                f"ETAT MOTEUR : {json.dumps(_gs_brief(last_gs), ensure_ascii=False)}",
+                progress.brief(),
                 "HISTORIQUE RECENT : " + (", ".join(history[-6:]) if history else "(debut)"),
             ]
             if known_text:
@@ -581,6 +562,18 @@ class CharacterCreationController:
             if stage_guard_note:
                 prompt_parts.append(f"ALERTE CONTROLEUR :\n{stage_guard_note}")
                 stage_guard_note = ""
+            menu = perception.menu_brief(last_gs, ui_mode) if pending_contact_sheet is None else ""
+            if menu:
+                prompt_parts.append(menu)
+            elif use_live and pending_contact_sheet is None:
+                hint = perception.ocr_hint(img)
+                if hint:
+                    prompt_parts.append(hint)
+                    self._log("ocr", step=step_idx, hint=hint)
+            def recapture():
+                return driver_mod.capture_crop_hd(region="full_1024", focus=False, remote_url=remote_url)
+
+            sample = perception.motion_sample(recapture) if use_live and current_menu else None
             image_for_llm = img
             if pending_contact_sheet is not None:
                 image_for_llm = pending_contact_sheet
@@ -597,6 +590,8 @@ class CharacterCreationController:
             user_prompt = "\n\n".join(prompt_parts)
             t_call = time.monotonic()
             try:
+                if use_live and image_for_llm is None:
+                    raise ValueError("Capture du menu indisponible")
                 decision = self._call_backend(user_prompt, image=image_for_llm)
             except Exception as exc:
                 backend_errors += 1
@@ -617,6 +612,7 @@ class CharacterCreationController:
             backend_errors = 0
             # Re-observation legere post-inference : si la partie vient d'entrer en jeu pendant l'appel LLM,
             # ne pas appliquer des touches de creation de personnage sur le HUD.
+            post_gs = None
             if use_live:
                 try:
                     post_gs = driver_mod.read_game_state()
@@ -635,17 +631,36 @@ class CharacterCreationController:
                             if is_in_game(post_gs, live=False) and observed_out_of_game:
                                 last_gs = post_gs
                                 self._log("post_llm_ingame_detected", step=step_idx, game_state=_gs_brief(post_gs))
-                                actions = []
                                 break
                         except Exception:
                             pass
 
+            if post_gs is not None and observed_out_of_game and is_in_game(post_gs, live=use_live):
+                continue
+
+            check = "unchanged"
+            if use_live or post_gs is not None:
+                check = perception.menu_check(last_gs, post_gs, img, recapture if use_live else None, sample)
+            if check not in perception.MENU_OK:
+                rejected += 1
+                self._log("stale_decision_discarded", step=step_idx, reason=check,
+                          before=(last_gs.get("menu") or {}).get("screen_id"),
+                          after=((post_gs or {}).get("menu") or {}).get("screen_id"))
+                if rejected == 3 and sondeur_runs < MAX_SONDEUR_RUNS:
+                    _run_sondeur("Identifier le menu actif après changements répétés.\n" + progress.brief(), step_idx=step_idx)
+                if rejected >= 6:
+                    return {"ok": False, "steps": step_idx, "status": "MENU_UNSTABLE", "build": self.build,
+                            "game_state": last_gs, "history": history}
+                continue
+            rejected = 0
             actions = decision.get("actions") or []
             if not isinstance(actions, list):
                 actions = []
             if not actions:
                 empty_decision_streak += 1
                 self._log("empty_decision", step=step_idx, streak=empty_decision_streak)
+                if empty_decision_streak == 3 and sondeur_runs < MAX_SONDEUR_RUNS:
+                    _run_sondeur("Identifier le panneau et les actions possibles.\n" + progress.brief(), step_idx=step_idx)
                 if empty_decision_streak >= MAX_EMPTY_DECISIONS:
                     self._log("empty_decision_give_up", step=step_idx, streak=empty_decision_streak)
                     return {
@@ -659,14 +674,23 @@ class CharacterCreationController:
                     }
                 continue
             empty_decision_streak = 0
+            model_step = progress.decide(last_gs, decision, still=still_screen_streak > 0)
             self._log(
                 "decision",
                 step=step_idx,
                 ui_mode=ui_mode,
                 model_step=decision.get("step"),
+                panel_step=model_step,
+                no_progress=progress.count,
+                menu_check=check,
+                observed_choice=progress.record["observed"].get(model_step),
                 thought=decision.get("thought"),
                 actions=actions,
                 backend_s=round(time.monotonic() - t_call, 1),
+                profile=getattr(self.backend, "last_profile", {}),
+                vision=image_for_llm is not None,
+                menu_screen=(last_gs.get("menu") or {}).get("screen_id") if menu else None,
+                menu_tick=last_gs.get("menu_tick") if menu else None,
             )
             print(
                 f"[CHARGEN] Pas {step_idx}/{self.max_steps} | mode={ui_mode} | step={decision.get('step')} | actions={actions}",
@@ -699,43 +723,24 @@ class CharacterCreationController:
                     return True
                 return len(acts) == 1 and _is_enter_press(acts[0])
 
-            model_step = str(decision.get("step") or "").strip().lower()
             if model_step in ("confirm", "prologue_choice", "ingame"):
                 has_confirmed_play = True
-            if model_step:
-                stage_counts[model_step] = stage_counts.get(model_step, 0) + 1
-            stage_limit_hit = bool(model_step and stage_counts.get(model_step, 0) >= MAX_STEPS_PER_STAGE)
-            # Ne pas annuler une 18e reponse valide de validation (enter seul ou done) avant execution ;
-            # n'accorder qu'un seul pas de grace (au-dela de MAX_STEPS_PER_STAGE + 1, abandon garanti).
-            if stage_limit_hit and (
-                not _is_pure_validation(actions) or stage_counts.get(model_step, 0) > MAX_STEPS_PER_STAGE
+            if progress.count >= MAX_STEPS_PER_STAGE and not (
+                progress.count == MAX_STEPS_PER_STAGE and _is_pure_validation(actions)
             ):
-                if model_step == "feats" and use_live and not feats_fallback_used:
-                    feats_fallback_used = True
-                    stage_counts[model_step] = 0
-                    self._log("feats_auto_recommended", step=step_idx, reason="stage_count_limit")
-                    try:
-                        driver_mod.run_ui_macro("recommended_feat", remote_url=remote_url)
-                        history.append("macro(recommended_feat:auto)")
-                    except Exception as exc:
-                        self._log("action_error", step=step_idx, action="macro", error=str(exc))
+                if not progress.probed and sondeur_runs < MAX_SONDEUR_RUNS:
+                    _run_sondeur(
+                        "Identifier l'étape active et le moyen de poursuivre sans refaire les choix.\n" + progress.brief(),
+                        step_idx=step_idx,
+                    )
+                    progress.count = MAX_STEPS_PER_STAGE - 3
                     continue
-                if model_step == "skills" and use_live and not skills_fallback_used:
-                    skills_fallback_used = True
-                    stage_counts[model_step] = 0
-                    self._log("skills_auto_recommended", step=step_idx, reason="stage_count_limit")
-                    try:
-                        driver_mod.run_ui_macro("recommended_skills", remote_url=remote_url)
-                        history.append("macro(recommended_skills:auto)")
-                    except Exception as exc:
-                        self._log("action_error", step=step_idx, action="macro", error=str(exc))
-                    continue
-                self._log("stage_stuck_give_up", step=step_idx, model_step=model_step, stage_count=stage_counts[model_step])
+                self._log("stage_stuck_give_up", step=step_idx, model_step=model_step, stage_count=progress.count)
                 return {
                     "ok": False,
                     "steps": step_idx,
                     "status": "STAGE_STUCK",
-                    "error": f"Etape {model_step!r} bloquee apres {stage_counts[model_step]} pas.",
+                    "error": f"Pas de nouvel état après {progress.count} décisions, étape estimée {model_step!r}.",
                     "build": self.build,
                     "game_state": last_gs,
                     "history": history,
@@ -907,7 +912,13 @@ class CharacterCreationController:
                 self._log("action", step=step_idx, ui_mode=ui_mode, action=name, args=args)
                 act_res: Any = None
                 try:
-                    if self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
+                    if name == "procedure":
+                        pilot = getattr(self.driver_adapter, "probe_driver", None)
+                        if use_live:
+                            probe = load_nest_module("Sondeur", "content/probe_agent.py")
+                            pilot = probe.LiveProbeDriver(driver_mod, remote_url)
+                        act_res = procedures.replay(ui_knowledge, args.get("id"), ui_mode, pilot)
+                    elif self.driver_adapter is not None and hasattr(self.driver_adapter, "execute"):
                         act_res = self.driver_adapter.execute(name, args)
                     elif use_live:
                         if name == "macro":
@@ -963,7 +974,8 @@ class CharacterCreationController:
                         elif name == "wait":
                             time.sleep(min(8.0, max(0.2, float(args.get("seconds", 1.5)))))
                 except Exception as exc:
-                    if STOP_REQUEST_PATH.is_file() or exc.__class__.__name__ == "StoppedByUser":
+                    if (STOP_REQUEST_PATH.is_file() or exc.__class__.__name__ == "StoppedByUser"
+                            or getattr(getattr(exc, "response", None), "status_code", None) == 423):
                         self._log("stop", step=step_idx)
                         return {
                             "ok": False,
@@ -1001,7 +1013,10 @@ class CharacterCreationController:
                 if isinstance(act_res, dict) and ("screen" in act_res or "client" in act_res):
                     done_payload["client"] = act_res.get("client")
                     done_payload["screen"] = act_res.get("screen")
+                progress.sent(last_gs, decision, name, args)
                 self._log("action_done", **done_payload)
+                if name == "procedure":
+                    break
                 sig = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                 if name in ("wait", "done"):
                     continue

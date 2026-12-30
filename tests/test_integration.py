@@ -436,4 +436,175 @@ class Integration(unittest.TestCase):
         self.assertEqual(rep.to_nest, "Organisateur")
         backend.chat_json.assert_not_called()
 
+    def test_chargen_attributes_no_false_stagnation_and_enter_loop_guard(self):
+        """Changement local de chiffres sur attributes ne declenche pas Sondeur, et enter_loop_guard coupe la boucle enter+fleches."""
+        import shutil
+        from PIL import Image, ImageDraw
+
+        chargen = load("Joueur", "content/chargen_controller.py")
+        tmp = Path(tempfile.mkdtemp(prefix="k2_cg_attr_"))
+        try:
+            # 4 captures simulant 4 ajustements de chiffres sur attributes (petits rectangles blancs ~0.2% de l'ecran)
+            frames = []
+            for idx in range(5):
+                im = Image.new("RGB", (1024, 768), (12, 24, 20))
+                draw = ImageDraw.Draw(im)
+                draw.rectangle([(340, 180 + idx * 55), (420, 215 + idx * 55)], fill=(200, 245, 220))
+                draw.rectangle([(760, 140), (840, 175)], fill=(200 - idx * 35, 240, 210))
+                frames.append(im)
+
+            sondeur_calls = []
+            prompts_seen = []
+
+            class AttrBackend:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def chat_json(self, **kwargs):
+                    if kwargs.get("agent_name") == "Sondeur":
+                        sondeur_calls.append(True)
+                        return {"done": True, "learned": []}
+                    prompts_seen.append(str(kwargs.get("user_text") or ""))
+                    self.n += 1
+                    if self.n == 1:
+                        return {"step": "attributes", "thought": "fermer popup", "actions": [{"action": "press", "args": {"key": "enter"}}]}
+                    if self.n == 2:
+                        return {
+                            "step": "attributes",
+                            "thought": "fermer infobulle puis +5",
+                            "actions": [
+                                {"action": "press", "args": {"key": "enter"}},
+                                {"action": "press", "args": {"key": "right", "repeat": 5}},
+                            ],
+                        }
+                    return {"step": "attributes", "thought": "ajuster", "actions": [{"action": "press", "args": {"key": "down", "repeat": 1}}]}
+
+            class AttrAdapter:
+                def __init__(self) -> None:
+                    self.idx = 0
+                    self.executed = []
+                    self.sessions_dir = tmp
+
+                def observe(self):
+                    im = frames[min(self.idx, len(frames) - 1)]
+                    self.idx += 1
+                    return {"game_state": {"fresh": False, "ingame": False, "leader_valid": False}, "ui_mode": "CHARGEN", "image": im}
+
+                def execute(self, action, args):
+                    self.executed.append((action, dict(args)))
+                    return {"ok": True}
+
+            ad = AttrAdapter()
+            chargen.CharacterCreationController(backend=AttrBackend(), max_steps=4, driver_adapter=ad).run()
+            self.assertEqual(sondeur_calls, [], "Un changement local de chiffres ne doit pas declencher Sondeur")
+            # Pas 1 : enter seul ; Pas 2 : le enter redondant devant right(5) doit etre supprime par enter_loop_guard
+            self.assertEqual(ad.executed[0], ("press", {"key": "enter"}))
+            self.assertEqual(ad.executed[1], ("press", {"key": "right", "repeat": 5}))
+            self.assertTrue(any("ALERTE CONTROLEUR" in p for p in prompts_seen[2:]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hud_popup_click_space_ui_changed_and_no_sondeur_loop(self):
+        """Verifie la conversion space=768x576, verify(ui_changed) sur popup HUD, et le refus de Sondeur en HUD_INGAME."""
+        import shutil
+        from types import SimpleNamespace
+        from core.campaign import snapshot, verify
+        from core.handoff import HandoffReport
+
+        player = load("Joueur", "content/player_agent.py")
+        solver = load("Resolveur", "content/solver_agent.py")
+
+        # 1. Conversion explicite d'un clic lu sur l'apercu 768x576 -> normalisation 1024x768
+        sent_clicks = []
+        fake_drv = SimpleNamespace(
+            do_click=lambda x, y, **kw: sent_clicks.append((round(x, 4), round(y, 4), kw.get("norm"))) or {"ok": True}
+        )
+        res_click = player._execute_live_action(
+            fake_drv,
+            "click",
+            {"x": 384, "y": 300, "space": "768x576"},
+            remote_url="http://127.0.0.1:8081",
+        )
+        self.assertTrue(res_click["ok"])
+        self.assertEqual(sent_clicks, [(round(512.0 / 1024.0, 4), round(400.0 / 768.0, 4), True)])
+
+        # 2. verify("ui_changed") detecte la fermeture ou la persistance d'une popup HUD sans changement de ui_mode
+        base_gs = {"fresh": True, "module": "001ebo", "tick": 100, "paused": True, "unpaused_samples": 10}
+        s_open = snapshot({**base_gs, "_popup_ok": True}, "HUD_INGAME")
+        s_still = snapshot({**base_gs, "tick": 120, "_popup_ok": True}, "HUD_INGAME")
+        s_closed = snapshot({**base_gs, "tick": 130, "_popup_ok": False}, "HUD_INGAME")
+        self.assertEqual(verify("ui_changed", s_open, s_still, False), "not_observed")
+        self.assertEqual(verify("ui_changed", s_open, s_closed, False), "observed")
+
+        # 3. En HUD_INGAME, une escalade volontaire du Joueur avec suggested_nest=Sondeur part vers Resolveur (jamais Sondeur)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="k2_hud_nosondeur_"))
+        try:
+            adapter = SimpleNamespace(
+                sessions_dir=tmp_dir,
+                observe=lambda: {
+                    "game_state": {"fresh": True, "ingame": True, "leader_valid": True, "hud_visible": True, "module": "001ebo", "paused": True, "pause_mask": 2},
+                    "ui_mode": "HUD_INGAME",
+                    "image": None,
+                },
+                get_state=lambda: {"fresh": True, "ingame": True, "leader_valid": True, "hud_visible": True, "module": "001ebo", "paused": True, "pause_mask": 2},
+                execute=lambda *_a, **_kw: {"ok": True},
+            )
+            esc_backend = SimpleNamespace(
+                last_profile={},
+                chat_json=lambda **_kw: {
+                    "thought": "popup journal visible",
+                    "actions": [{"action": "escalate", "args": {"reason": "Notification journal", "suggested_nest": "Sondeur"}}],
+                },
+            )
+            rep = player.run_player_turn(esc_backend, session_id="s_hud", next_seq=1, max_steps=1, driver_adapter=adapter, dry_run=True)
+            self.assertEqual(rep.to_nest, "Resolveur")
+
+            # 4. Resolveur refuse consult_nest(Sondeur) en HUD_INGAME et prescrit dismiss_popup (sans Echap)
+            sol_backend = SimpleNamespace(
+                chat_json=lambda **_kw: {"thought": "sondons", "decision": "consult_nest", "nest": "Sondeur", "question": "fermer popup"}
+            )
+            sol_rep = solver.run_solver_turn(sol_backend, rep, session_id="s_hud", next_seq=2, dry_run=True)
+            self.assertEqual(sol_rep.status, "RESUME")
+            self.assertEqual(sol_rep.to_nest, "Joueur")
+            self.assertIn("dismiss_popup", sol_rep.directive)
+
+            # 5. Resolveur refuse aussi une 2e consultation de Sondeur sur le meme incident modal
+            modal_esc = HandoffReport(
+                session_id="s_hud",
+                seq=3,
+                from_nest="Joueur",
+                to_nest="Resolveur",
+                incident_id="s_hud-inc-0003",
+                status="ESCALATE",
+                reason="Menu modal inconnu",
+                game_state={"module": "001ebo"},
+                data={"ui_mode": "MODAL_GUI", "screen_known": False},
+            )
+            already = [
+                HandoffReport(
+                    session_id="s_hud",
+                    seq=4,
+                    from_nest="Sondeur",
+                    to_nest="Resolveur",
+                    incident_id="s_hud-inc-0003",
+                    status="RESUME",
+                    directive="touche enter -> valide",
+                    summary_md="enter valide",
+                )
+            ]
+            sol_rep2 = solver.run_solver_turn(
+                sol_backend,
+                modal_esc,
+                session_id="s_hud",
+                next_seq=5,
+                consulted_reports=already,
+                dry_run=True,
+            )
+            self.assertEqual(sol_rep2.status, "RESUME")
+            self.assertEqual(sol_rep2.to_nest, "Joueur")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+
 

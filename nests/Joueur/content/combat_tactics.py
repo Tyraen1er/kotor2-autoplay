@@ -196,6 +196,7 @@ class TacticalCombatController:
         last_combat_diff = ""
         idle_rounds = 0
         rounds_run = 0
+        world_ran = False
         stop_reason = "ROUNDS_COMPLETED"
         module = ""
 
@@ -248,6 +249,7 @@ class TacticalCombatController:
                 st = {}
 
             rounds_run += 1
+            world_ran = world_ran or st.get("world_ran") is True
             c_chunk = str(st.get("combat_log_diff") or "").strip()
             f_chunk = str(st.get("feedback_log_diff") or "").strip()
             last_combat_diff = c_chunk
@@ -274,6 +276,7 @@ class TacticalCombatController:
         return {
             "ok": stop_reason in ("ROUNDS_COMPLETED", "COMBAT_ENDED"),
             "rounds_executed": rounds_run,
+            "world_ran": world_ran,
             "stop_reason": stop_reason,
             "tactics": tactics_history,
             "combat_log_diff": "\n".join(combat_lines),

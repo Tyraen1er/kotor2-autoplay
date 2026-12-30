@@ -27,6 +27,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
 from core.handoff import HandoffReport  # noqa: E402
 from core.paths import SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
+from core import expertise, perception, procedures
 from core.ui_knowledge import UIKnowledge, screen_signature, signature_distance  # noqa: E402
 
 PROMPT_PATH = NEST_DIR / "documentation" / "probe_prompt.md"
@@ -80,6 +81,16 @@ class LiveProbeDriver:
     def capture(self) -> Any:
         return self.driver_mod.do_capture(grid=False, focus=False, remote_url=self.remote_url)
 
+    def menu_state(self) -> dict:
+        reader = getattr(self.driver_mod, "read_menu_state", None)
+        return reader() if callable(reader) else {}
+
+    def mode(self, img: Any) -> str:
+        gs = self.driver_mod.read_game_state()
+        if gs.get("combat") or gs.get("dlg_active") or img is None:
+            return "INTERRUPTED"
+        return self.driver_mod.detect_ui_mode(gs, img)
+
     def probe(self, key: str) -> dict[str, Any]:
         return self.driver_mod.probe_key(key, remote_url=self.remote_url)
 
@@ -119,7 +130,7 @@ def _call_backend(backend: Any, system_prompt: str, user_text: str, image: Any) 
     sig = inspect.signature(backend.chat_json)
     params = sig.parameters
     accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    mime, image_b64 = encode_pil_image_b64(image, max_width=IMAGE_MAX_WIDTH, fmt="PNG" if image is not None and image.width <= 700 else "JPEG", quality=90)
+    mime, image_b64 = encode_pil_image_b64(image, max_width=IMAGE_MAX_WIDTH)
     kwargs: dict[str, Any] = {
         "system_prompt": system_prompt,
         "user_text": user_text,
@@ -168,7 +179,7 @@ def explore_screen(
     Retourne {"status", "probes", "learned", "knowledge_text", "summary", "history"}.
     """
     knowledge = knowledge or UIKnowledge()
-    system_prompt = load_system_prompt()
+    system_prompt = load_system_prompt() + expertise.guide("Sondeur")
     result: dict[str, Any] = {
         "status": "BUDGET",
         "probes": 0,
@@ -211,6 +222,7 @@ def explore_screen(
 
     history: list[str] = []
     learned_all: list[dict[str, str]] = []
+    trace: list[dict] = []
     last_image = img
     backend_errors = 0
     action_errors = 0
@@ -233,6 +245,11 @@ def explore_screen(
                 return sid
         return ""
 
+    def _read_menu() -> dict:
+        if isinstance(probe_driver, LiveProbeDriver):
+            return probe_driver.menu_state()
+        return {}
+
     def _apply_probe(key_to_test: str, attempt_num: int) -> bool:
         """Execute une sonde, met a jour l'historique et re-synchronise `entry` si l'ecran a bascule."""
         nonlocal entry, known_text, last_image, img, action_errors, status, history, screen_visits
@@ -240,6 +257,15 @@ def explore_screen(
             status = "STOPPED"
             return False
         try:
+            if key_to_test == "enter" and isinstance(probe_driver, LiveProbeDriver):
+                fresh = probe_driver.capture()
+                panel = _read_menu().get("menu") or {}
+                if (fresh is None or panel.get("screen_id") in ("saveload_p", "message_box")
+                        or _screen_is_sensitive(perception.ocr_hint(fresh))):
+                    history.append("Validation refusée sur menu sensible ou sans capture.")
+                    _log_event(session_id, {"event": "key_refused", "key": "enter", "reason": "visual_guard"})
+                    trace.clear()
+                    return True
             res = probe_driver.probe(key_to_test)
             if (STOP_REQUEST_PATH.is_file() or res.get("stopped") or res.get("status_code") == 423
                     or res.get("stop_reason") == "STOPPED_BY_USER"):
@@ -248,6 +274,7 @@ def explore_screen(
             if res.get("ok") is False and not res.get("dry_run"):
                 raise RuntimeError(res.get("error") or "Échec de la sonde")
         except Exception as exc:
+            trace.clear()
             action_errors += 1
             history.append(f"essai {attempt_num} : {key_to_test} -> ERREUR : {exc}")
             _log_event(session_id, {"event": "probe_error", "attempt": attempt_num, "key": key_to_test, "error": str(exc)})
@@ -282,15 +309,24 @@ def explore_screen(
         _log_event(session_id, {"event": "probe", "attempt": attempt_num, "key": key_to_test, "change": change})
         last_image = res.get("comparison_image") or last_image
 
+        if not change.get("changed_cells") or key_to_test not in procedures.KEYS:
+            trace.clear()
         # Detection objective d'un changement d'ecran (ex. sous-ecran ouvert apres `enter`)
         if entry is not None and entry.get("sig") and change.get("changed_cells"):
             try:
                 after_img = res.get("after_image") or probe_driver.capture()
-                if after_img is not None:
+                if after_img is None:
+                    trace.clear()
+                else:
                     after_sig = screen_signature(after_img)
+                    if key_to_test in procedures.KEYS:
+                        trace.append(dict(screen=entry["id"], key=key_to_test,
+                                          before=screen_signature(img), after=after_sig))
+                    img = after_img
                     # Hysteresis : evite les faux changements d'ecran lors d'une simple rotation d'apercu 3D.
                     switch_threshold = max(knowledge.threshold * 2.5, 11.0)
                     if signature_distance(entry.get("sig"), after_sig) > switch_threshold:
+                        trace.clear()
                         prev_id = entry["id"]
                         knowledge.learn(prev_id, key=key_to_test, effect=f"fait basculer vers un autre ecran ({prev_id} -> nouvel ecran)")
                         new_entry, new_created = knowledge.ensure_screen(after_img)
@@ -305,14 +341,13 @@ def explore_screen(
                         probed_on.setdefault(entry["id"], set()).clear()
                         history = [f"(changement d'ecran detecte : {prev_id} -> {entry['id']})"]
                         history.append(f"(nouvel ecran {entry['id']} : aucun essai n'a encore ete fait dessus ; les essais precedents concernaient {prev_id})")
-                        img = after_img
                         last_image = after_img
                         _log_event(
                             session_id,
                             {"event": "screen_changed", "from_screen": prev_id, "to_screen": entry["id"], "new": new_created, "key": key_to_test},
                         )
             except Exception:
-                pass
+                trace.clear()
         return True
 
     # Si `first_key` est fourni par l'appelant (ex. action `probe` de chargen), sonder tout de suite sans gaspiller un appel Vision !
@@ -338,6 +373,10 @@ def explore_screen(
             status = "STOPPED"
             break
         blocks = [f"OBJECTIF : {objective}", f"TOUR {attempt}/{max_probes}"]
+        state = _read_menu()
+        menu = perception.menu_brief(state)
+        if menu:
+            blocks.append(menu)
         if img is None:
             blocks.append("ECRAN ACTUEL : aucune capture disponible (mode sans ecran).")
         elif known_text:
@@ -366,6 +405,17 @@ def explore_screen(
         if STOP_REQUEST_PATH.is_file():
             status = "STOPPED"
             break
+        if expertise.declined(decision):
+            result["refusal"] = decision
+            status = "OUT_OF_SCOPE"
+            break
+        if perception.menu_changed(state, _read_menu(), img, probe_driver.capture):
+            trace.clear()
+            _log_event(session_id, {"event": "stale_decision_discarded", "attempt": attempt})
+            status = "SCREEN_CHANGED"
+            thought = "Menu modifié pendant la réflexion, réobserver avant toute action."
+            entry = None
+            break
         thought = str(decision.get("thought") or "").strip()
         for item in _normalize_learned(decision.get("learned")):
             # Attribution : la conclusion ne peut porter que sur un ecran ou la touche a reellement
@@ -380,6 +430,13 @@ def explore_screen(
                     pass
                 _log_event(session_id, {"event": "learned", **item, "screen": target_screen})
 
+        if (entry and decision.get("done") and decision.get("procedure")
+                and not _screen_is_sensitive(objective, thought, known_text)):
+            try:
+                saved = procedures.learn(knowledge, entry["id"], decision["procedure"], trace)
+                _log_event(session_id, {"event": "procedure", "saved": saved})
+            except OSError as exc:
+                _log_event(session_id, {"event": "procedure_error", "error": str(exc)})
         next_key = str(decision.get("next_key") or "").strip().lower()
         if decision.get("done") or not next_key:
             status = "RESOLVED"
@@ -394,7 +451,10 @@ def explore_screen(
         # exploratoire, pour ne pas ecraser ni supprimer une sauvegarde en sondant.
         entry_notes = ((entry or {}).get("notes") or []) if entry is not None else []
         entry_label = (entry or {}).get("label") or "" if entry is not None else ""
-        if next_key == "enter" and _screen_is_sensitive(objective, thought, known_text, entry_label, *entry_notes):
+        if next_key == "enter" and (
+            (state.get("menu") or {}).get("screen_id") in ("saveload_p", "message_box")
+            or _screen_is_sensitive(objective, thought, known_text, entry_label, *entry_notes)
+        ):
             history.append(
                 f"essai {attempt} : touche 'enter' refusee (ecran sensible : sauvegarde/chargement/suppression/quitter, "
                 "aucune validation exploratoire autorisee)"
@@ -415,6 +475,8 @@ def explore_screen(
     result["knowledge_text"] = UIKnowledge.format_for_prompt(final_entry) if final_entry else "\n".join(
         f"touche {i['key']} -> {i['effect']}" for i in learned_all
     )
+    if status == "SCREEN_CHANGED":
+        result["knowledge_text"] = ""
     result["summary"] = thought
     _log_event(session_id, {"event": "end", **{k: result.get(k) for k in ("status", "probes")}})
     return result
@@ -432,6 +494,11 @@ def run_sondeur_turn(
     knowledge: UIKnowledge | None = None,
 ) -> HandoffReport:
     """Tour du Sondeur dans le relais : renvoie la connaissance acquise en directive a l'appelant."""
+    if input_report and input_report.data.get("ui_mode") in ("TERMINAL", "HUD_INGAME"):
+        terminal = input_report.data["ui_mode"] == "TERMINAL"
+        return expertise.refusal("Sondeur", {"reason": "Interface déjà identifiée, aucune sonde clavier.",
+                                           "suggested_nest": "Enigmes" if terminal else ""},
+                                 input_report, session_id, next_seq)
     if driver_adapter is not None:
         probe_driver = driver_adapter
     elif not dry_run:
@@ -456,6 +523,9 @@ def run_sondeur_turn(
         max_probes=max_probes,
         session_id=session_id,
     )
+    if res.get("status") == "OUT_OF_SCOPE":
+        return expertise.refusal("Sondeur", res["refusal"], input_report or HandoffReport(question=objective),
+                                 session_id, next_seq)
     directive = _truncate_lines(res.get("knowledge_text") or "")
     if res.get("summary"):
         directive = _truncate_lines(f"{directive}\nMarche a suivre : {res['summary']}")
@@ -469,7 +539,7 @@ def run_sondeur_turn(
         status = "ESCALATE" if to_nest == "Resolveur" else explore_status
     else:
         to_nest = caller if caller in ("Joueur", "Resolveur", "Organisateur") else "Joueur"
-        status = "RESUME" if explore_status in ("RESOLVED", "BUDGET") else explore_status
+        status = "RESUME" if explore_status in ("RESOLVED", "BUDGET", "SCREEN_CHANGED") else explore_status
     return HandoffReport(
         session_id=session_id,
         seq=next_seq,

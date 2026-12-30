@@ -1,0 +1,26 @@
+{
+  "work_area": [
+    3840,
+    2088
+  ],
+  "terminals": {
+    "Basalt Mistral 5 Nano (8080)": [
+      143,
+      1086,
+      1752,
+      936
+    ],
+    "KotOR 2 Driver (8081)": [
+      1971,
+      1060,
+      1752,
+      936
+    ],
+    "KotOR 2 Autoplay - Lanceur Rapide": [
+      1986,
+      70,
+      1752,
+      936
+    ]
+  }
+}

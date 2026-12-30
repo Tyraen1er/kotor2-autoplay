@@ -12,6 +12,8 @@ from typing import Any, Callable
 sys.dont_write_bytecode = True
 
 from core.basalt_manager import SingleAgentLock, build_backend
+from core.campaign import Campaign
+from core.objectives import ObjectiveStack, describe
 from core.handoff import (
     HandoffReport,
     append_timeline_event,
@@ -105,6 +107,14 @@ def execute_nest_turn(
             },
         )
 
+        # Le relais transmet seulement le sommet au Joueur. Les consultations
+        # hors campagne gardent leur fonctionnement initial.
+        plan = None
+        if continuous and nest in ("Joueur", "Resolveur"):
+            plan = ObjectiveStack(session_id, goal)
+            if not plan.path.exists():
+                plan.save()
+
         if nest == "Joueur":
             player_mod = load_nest_module("Joueur", "content/player_agent.py")
             run_player_turn = getattr(player_mod, "run_player_turn")
@@ -118,7 +128,9 @@ def execute_nest_turn(
                     "seq": seq,
                     "dry_run": dry_run,
                     "max_steps": max_steps,
-                    "goal": goal or (input_report.directive if input_report else ""),
+                    "goal": describe(plan.top) if plan and plan.top else goal or (input_report.directive if input_report else ""),
+                    "objective": plan.top if plan else None,
+                    "baseline": plan.state.get("baseline", {}) if plan else None,
                     "continuous": continuous,
                 },
             )
@@ -139,6 +151,7 @@ def execute_nest_turn(
                 {
                     "backend": backend,
                     "input_report": input_report,
+                    "plan": plan,
                     "consulted_reports": inc_reports,
                     "incident_reports": inc_reports,
                     "session_id": session_id,
@@ -192,6 +205,12 @@ def execute_nest_turn(
         if not report.from_nest:
             report.from_nest = nest
 
+        if nest == "Joueur" and plan:
+            plan.player_result(report)
+            if report.to_nest == "Resolveur":
+                report.data["campaign_brief"] = Campaign(session_id).brief()
+        if nest == "Joueur" and report.status == "ESCALATE":
+            report.data.setdefault("campaign_brief", Campaign(session_id).brief())
         report_path = write_report(report)
 
         append_timeline_event(

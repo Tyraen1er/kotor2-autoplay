@@ -5,8 +5,8 @@ Ce nid d'ingenierie Trieste est l'unique source de verite pour la couche bas niv
 ## Fichiers couverts
 
 - `driver/kotor2_driver.py` : facade publique (re-export 100 % compatible + CLI `argparse`). Unifie `sys.modules["kotor2_driver"]` et `sys.modules["driver.kotor2_driver"]` sur le meme objet module.
-  - `driver/_win32_input.py` : DPI awareness, `SCANCODES`, `SendInput` Win32/DirectInput, bureau virtuel multi-ecran (`_move_cursor_abs`), gestion fenetres, interruption immediate (`StoppedByUser`, `is_stop_requested`, `interruptible_sleep`) et wrappers HTTP `:8081` (`resolve_remote_url(..., require_server=...)`, `do_*`).
-  - `driver/_vision_ui.py` : captures `mss`, crops HD, `detect_ui_mode`, `screen_change`, sonde clavier (`probe_key`) et planche-contact (`scan_list_titles`).
+  - `driver/_win32_input.py` : DPI awareness, `SCANCODES`, `SendInput` Win32/DirectInput, bureau virtuel multi-ecran (`_move_cursor_abs`), gestion fenetres, interruption immediate (`StoppedByUser`, `is_stop_requested`, `interruptible_sleep`) et wrappers HTTP `:8081` (`resolve_remote_url(..., require_server=...)`, `do_*`, `do_capture` remontant explicitement le detail JSON sur HTTP 404).
+  - `driver/_vision_ui.py` : captures `mss`, crops HD, `detect_ui_mode`, `locate_popup_ok_1024`, `screen_change`, sonde clavier (`probe_key`) et planche-contact (`scan_list_titles`).
   - `driver/_telemetry.py` : suivi incremental `combat_log.txt` / `feedback_log.txt` et lecture temps reel `game_state.txt` (`telemetry_dev` v3).
   - `driver/_macros_nav.py` : `smart_step`, `heartbeat`, `navigate_to`, `advance_and_scan`, `run_combat_rounds`, `scale_coords_1024`, `read_save_last_module` et macros UI interruptibles (`run_ui_macro`, dont `quicksave` confirme par nouvelle ecriture de `SAVEGAME.sav` + 2 lectures stables).
 - `driver/kotor2_driver_server.py` : serveur HTTP `127.0.0.1:8081` sur le bureau interactif + thread de surveillance clavier global `F12` / `Pause` (`GetAsyncKeyState`, `_STOP_LOCK`, `hotkey_watcher_active` dans `/health`, `HTTP 423` sur toute sequence interrompue).
@@ -30,6 +30,6 @@ Les sous-modules `_win32_input`, `_vision_ui`, `_telemetry` et `_macros_nav` res
 3. **Popups et boutons KotOR 2 sans focus clavier** :
    - Menu principal (`MAIN_MENU`) : ignore `Enter` ; clic souris requis (`(620, 355)` / `(620, 345)` en `1024x768`).
    - Ecran Dons (`feats`) : `Enter` clique `OK` (alerte si `DONS RESTANTS > 0`), `right` passe au rang II (colonne 2) et n'ajoute **jamais** le don ; seul le clic sur *Ajouter/Choisir Don* `(708, 618)` (`macro("select_feat")`) ajoute le don.
-   - Notifications didacticielles HUD en jeu : leur bouton `[ OK ]` a une **bordure blanche** (aucun focus clavier, `Enter` est ignore et `Esc` ouvre *Options*) ; utiliser `macro("dismiss_popup")` qui clique `(500, 573)`.
+   - Notifications HUD et popups didacticielles centrées en jeu : leur bouton unique `[ OK ]` (bordure blanche ou cyan, hauteur variable `y ≈ 400` sur une notification d'1 ligne type « Nouvelle entrée dans le journal » jusqu'à `y ≈ 445..573` sur un grand tutoriel, parfois empilées) n'a pas de focus clavier en `HUD_INGAME` (`Enter` est ignoré et `Esc` ouvre *Options*) ; `macro("dismiss_popup")` localise le rectangle réel du bouton via `locate_popup_ok_1024` (en rejetant les boîtes à 2 boutons `[ OK ] / [ ANNULER ]`) et ferme jusqu'à 3 popups empilées d'affilée (repli `(500, 573)` hors capture live).
 4. **Compatibilite a chaud avec `:8081`** :
    - `run_ui_macro()` et `scan_list_titles()` composent leurs actions via `do_click`, `do_press` et `do_capture` (routes elementaires deja exposees par `:8081`), ce qui permet d'ajouter ou d'ajuster une macro sans redemarrer `kotor2_driver_server.py`.

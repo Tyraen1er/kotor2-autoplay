@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Réseau des nids · Autoplay</title>
+  <link rel="stylesheet" href="live.css">
+  <script defer src="live.js"></script>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 42 42" aria-hidden="true">
+      <path d="M21 2 38 12v18L21 40 4 30V12Z M4 12l17 10 17-10 M21 22v18 M13 7l17 10v17"/>
+    </svg>
+    <strong>KOTOR II <span>/</span> AUTOPLAY</strong>
+    <a id="details" href="index.html">Superviseur ↗</a>
+    <span id="session"></span>
+    <time id="clock"></time>
+  </header>
+  <main>
+    <section class="network panel">
+      <div class="top">
+        <div>
+          <div class="label"><i class="led"></i><span id="mode">Connexion au suivi</span></div>
+          <h1 id="active">En attente</h1>
+        </div>
+        <div class="elapsed"><div class="label" id="timerLabel">Durée</div><time id="timer">00:00</time></div>
+      </div>
+      <svg id="map" role="img" aria-label="Réseau des huit nids de jeu" viewBox="0 0 920 438">
+        <defs>
+          <pattern id="grid" width="23" height="23" patternUnits="userSpaceOnUse">
+            <circle cx="11" cy="11" r="1" fill="#7098c0" opacity=".22"/>
+          </pattern>
+          <radialGradient id="halo">
+            <stop stop-color="#183854" stop-opacity=".7"/>
+            <stop offset="1" stop-color="#081322" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#halo)"/>
+        <rect width="100%" height="100%" fill="url(#grid)"/>
+        <g fill="none" stroke="#1b344c"><circle cx="460" cy="221" r="151"/>
+          <circle cx="460" cy="221" r="207" stroke-dasharray="3 7"/></g>
+        <g id="wires"></g>
+        <g id="stream"></g>
+        <g id="nodes"></g>
+      </svg>
+      <div class="legend"><span>● Nid actif</span><span>⟶ Dernier relais</span><span id="phase"></span></div>
+    </section>
+    <section class="panel goals">
+      <h2>Objectifs <span id="module"></span></h2>
+      <div id="mission"></div>
+      <ol id="goals"></ol>
+      <div id="task"><h2 id="taskTitle">Dernière intention</h2><p id="question"></p></div>
+    </section>
+    <section class="panel history">
+      <h2>Relais récents <span id="hop"></span></h2>
+      <div id="events"></div>
+    </section>
+    <section class="panel resources">
+      <div class="shot">
+        <img id="image" alt="Dernière capture du jeu" hidden>
+        <span>Dernière capture</span>
+      </div>
+      <div class="meters">
+        <h2>Mémoire</h2>
+        <div id="ram"></div><div id="vram"></div>
+      </div>
+    </section>
+  </main>
+  <section id="alert" role="alert" hidden>
+    <div id="symbol">!</div>
+    <div id="headline"></div>
+    <div id="reason"></div>
+    <div id="foot"></div>
+    <a id="more" href="index.html">Ouvrir le superviseur</a>
+  </section>
+</body>
+</html>

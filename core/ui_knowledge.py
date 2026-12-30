@@ -108,11 +108,14 @@ class UIKnowledge:
         if entry is not None:
             return entry, False
         entries = self._load()
+        # L'éviction des plus anciennes entrées ne doit jamais dupliquer les identifiants.
+        serial = max((int(e["id"][7:]) for e in entries if str(e.get("id", "")).startswith("screen_")
+                      and str(e["id"])[7:].isdigit()), default=0) + 1
         if sig is None:
-            new_entry: dict[str, Any] = {"id": f"screen_{len(entries) + 1:03d}", "sig": [], "label": label}
+            new_entry: dict[str, Any] = {"id": f"screen_{serial:03d}", "sig": [], "label": label}
         else:
             new_entry = {
-                "id": f"screen_{len(entries) + 1:03d}",
+                "id": f"screen_{serial:03d}",
                 "sig": sig,
                 "label": label,
                 "keys": [],
@@ -170,6 +173,18 @@ class UIKnowledge:
             return entry
         return None
 
+    def store_procedure(self, screen_id: str, effect: str, steps: list) -> bool:
+        entries = self._load()
+        for entry in entries:
+            if entry["id"] == screen_id and not entry.get("stale"):
+                serial = int(entry.get("procedure_serial", 0)) + 1
+                entry["procedure_serial"] = serial
+                recipe = {"id": f"{screen_id}-{serial}", "effect": effect, "steps": steps}
+                entry["procedures"] = (entry.get("procedures", []) + [recipe])[-3:]
+                self._save(entries)
+                return True
+        return False
+
     def record_failure(self, screen_id: str, reason: str = "") -> dict[str, Any] | None:
         """Signale une stagnation/echec sur un ecran suppose connu : au bout de 2 echecs, le marque `stale` pour re-sondage."""
         entries = self._load()
@@ -180,6 +195,7 @@ class UIKnowledge:
             entry["failures"] = fails
             if fails >= 2:
                 entry["stale"] = True
+                entry.pop("procedures", None)
             if reason:
                 entry["last_failure"] = str(reason)[:160]
             entry["updated_at"] = _utc_now_iso()
@@ -199,7 +215,7 @@ class UIKnowledge:
         if str(entry.get("recipe") or "").strip():
             return True
         probes = int(entry.get("probes", 0) or 0)
-        return bool(entry.get("keys")) and probes > 0
+        return bool(entry.get("keys") or entry.get("procedures")) and probes > 0
 
     def get(self, screen_id: str) -> dict[str, Any] | None:
         for candidate in self._load():
@@ -226,6 +242,9 @@ class UIKnowledge:
             lines.append(f"touche {rec.get('key')} -> {rec.get('effect')}{suffix}")
         for note in entry.get("notes", [])[:3]:
             lines.append(f"note : {note}")
+        for proc in entry.get("procedures", []):
+            keys = " ".join(step["key"] for step in proc["steps"])
+            lines.append(f"procedure {proc['id']} ({keys}) → {proc['effect']}")
         if entry.get("recipe"):
             lines.append(f"sequence connue : {entry.get('recipe')}")
         return "\n".join(lines)

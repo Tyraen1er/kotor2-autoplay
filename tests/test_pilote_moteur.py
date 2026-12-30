@@ -130,7 +130,8 @@ class TestPiloteMoteur(unittest.TestCase):
             mock.patch.object(drv, "do_click", side_effect=lambda x, y, **kw: clicks.append((x, y)) or {"ok": True}),
             mock.patch.object(drv.time, "sleep"),
         ):
-            drv.run_ui_macro("dismiss_popup", args={"wait_s": 0.0})
+            with mock.patch.object(drv, "locate_popup_ok_1024", return_value=(500, 573)):
+                drv.run_ui_macro("dismiss_popup", args={"image": object(), "max_dismiss": 1, "wait_s": 0.0})
             drv.run_ui_macro("select_feat", args={"wait_s": 0.0})
             drv.run_ui_macro("recommended_feat", args={"wait_s": 0.0})
             drv.run_ui_macro("toggle_solo")
@@ -644,6 +645,60 @@ class TestPiloteMoteur(unittest.TestCase):
             drv._bounce(1, interact=True, module="101per", backend="scan", remote_url=None)
         self.assertNotIn("r", pressed_keys)
         self.assertEqual(pressed_keys, ["e", "s", "a"])
+
+    def test_locate_popup_ok_and_dismiss_stacked_popups(self) -> None:
+        """locate_popup_ok_1024 detecte les popups courtes (y~400) et hautes (y~446), rejette les 2-boutons, et dismiss_popup ferme les popups empilees."""
+        from PIL import Image, ImageDraw
+        import driver.kotor2_driver as drv
+
+        def _make_popup_frame(*, btn_y_top: int | None, cyan: bool = True, two_buttons: bool = False) -> Image.Image:
+            im = Image.new("RGB", (1024, 768), (24, 18, 22))
+            draw = ImageDraw.Draw(im)
+            border = (35, 175, 155) if cyan else (225, 225, 220)
+            if btn_y_top is not None:
+                draw.rectangle([(250, 310), (720, btn_y_top + 48)], outline=(35, 175, 155), width=2)
+                if two_buttons:
+                    draw.rectangle([(360, btn_y_top), (485, btn_y_top + 26)], outline=border, width=2)
+                    draw.rectangle([(535, btn_y_top), (660, btn_y_top + 26)], outline=border, width=2)
+                else:
+                    draw.rectangle([(448, btn_y_top), (574, btn_y_top + 26)], outline=border, width=2)
+            return im
+
+        # 1. Popup courte "NOUVELLE ENTREE DANS LE JOURNAL" (y=387..413 -> centre ~ (511, 400))
+        short_popup = _make_popup_frame(btn_y_top=387, cyan=True)
+        pos_short = drv.locate_popup_ok_1024(short_popup)
+        self.assertIsNotNone(pos_short)
+        assert pos_short is not None
+        self.assertTrue(495 <= pos_short[0] <= 525 and 395 <= pos_short[1] <= 405, f"pos_short={pos_short}")
+
+        # 2. Popup didacticielle blanche (y=432..458 -> centre ~ (511, 445))
+        tall_popup = _make_popup_frame(btn_y_top=432, cyan=False)
+        pos_tall = drv.locate_popup_ok_1024(tall_popup)
+        self.assertIsNotNone(pos_tall)
+        assert pos_tall is not None
+        self.assertTrue(495 <= pos_tall[0] <= 525 and 440 <= pos_tall[1] <= 450, f"pos_tall={pos_tall}")
+
+        # 3. Boite de confirmation a 2 boutons ([ OK ] + [ ANNULER ]) -> rejetee
+        confirm_2btn = _make_popup_frame(btn_y_top=400, cyan=True, two_buttons=True)
+        self.assertIsNone(drv.locate_popup_ok_1024(confirm_2btn))
+
+        # 4. dismiss_popup ferme 2 popups empilees d'un seul coup (tutoriel haut -> notification journal courte -> HUD)
+        clean_hud = _make_popup_frame(btn_y_top=None)
+        captures = [short_popup, clean_hud]
+        clicked: list[tuple[int, int]] = []
+        with (
+            mock.patch.object(drv, "find_kotor2_window", return_value={"hwnd": 12345, "width": 1024, "height": 768, "left": 0, "top": 0}),
+            mock.patch.object(drv, "do_capture", side_effect=lambda **_kw: captures.pop(0) if captures else clean_hud),
+            mock.patch.object(drv, "do_click", side_effect=lambda x, y, **_kw: clicked.append((int(x), int(y))) or {"ok": True}),
+            mock.patch.object(drv.time, "sleep"),
+        ):
+            res = drv.run_ui_macro("dismiss_popup", args={"image": tall_popup, "wait_s": 0.0})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["detected"])
+        self.assertEqual(res["dismissed_count"], 2)
+        self.assertEqual(len(clicked), 2)
+        self.assertTrue(440 <= clicked[0][1] <= 450)
+        self.assertTrue(395 <= clicked[1][1] <= 405)
 
 
 if __name__ == "__main__":

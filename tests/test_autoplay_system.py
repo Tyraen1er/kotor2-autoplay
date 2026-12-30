@@ -1040,6 +1040,11 @@ class TestAutoplaySystem(unittest.TestCase):
             try:
                 cont_backend = MockScriptedBackend(
                     responses={
+                        "Resolveur": [
+                            {"decision": "plan", "operation": "replace", "objectives": [
+                                {"kind": "EXAMINER", "target": "HUD", "success": "Observation disponible"}]},
+                            {"decision": "escalate_human", "summary": "Fin du scénario de test"},
+                        ],
                         "Joueur": [
                             {"actions": [{"action": "wait", "args": {"seconds": 0.1}}]},
                             {"actions": [{"action": "done", "args": {"summary": "2e tranche terminee"}}]},
@@ -1057,10 +1062,13 @@ class TestAutoplaySystem(unittest.TestCase):
                     mock_backend=cont_backend,
                 )
                 res_cont = orch.run(start_nest="Joueur", session_id=f"test_cont_{os.getpid()}")
-                self.assertEqual(res_cont["status"], "DONE")
-                self.assertEqual(res_cont["hops"], 2)
-                self.assertEqual(res_cont["reports"][0]["to_nest"], "Joueur")
-                self.assertEqual(res_cont["reports"][0]["status"], "CONTINUE")
+                self.assertEqual(res_cont["status"], "BLOCKED")
+                self.assertEqual(res_cont["hops"], 5)
+                self.assertEqual([r["status"] for r in res_cont["reports"]],
+                                 ["PLAN_REQUIRED", "RESUME", "CONTINUE", "OBJECTIVE_REACHED", "BLOCKED"])
+                self.assertEqual(res_cont["reports"][2]["to_nest"], "Joueur")
+                self.assertEqual(res_cont["reports"][3]["to_nest"], "Resolveur")
+                self.assertEqual(res_cont["final_report"]["reason"], "Fin du scénario de test")
 
                 # Test sentinelle STOP_REQUEST_PATH
                 STOP_REQUEST_PATH.write_text("stop\n", encoding="utf-8")
@@ -2043,7 +2051,7 @@ class TestAutoplaySystem(unittest.TestCase):
             self.assertIsNotNone(found)
             self.assertEqual(found["tag"], "kreia_npc")
 
-            # 3. BasaltHTTPBackend : retry 1x sur JSON tronque avec max_tokens augmente + 768 par defaut pour Joueur
+            # 3. BasaltHTTPBackend : retry 1x sur JSON tronque avec max_tokens augmente + 4096 par defaut pour Joueur
             sent_payloads: list[dict[str, Any]] = []
 
             class FakeResp:
@@ -2072,8 +2080,8 @@ class TestAutoplaySystem(unittest.TestCase):
             with mock.patch.object(backend_http._session, "post", side_effect=fake_post):
                 out_json = backend_http.chat_json("sys", "usr", agent_name="Joueur")
             self.assertEqual(out_json["thought"], "ok")
-            self.assertEqual(sent_payloads[0]["max_tokens"], 768)
-            self.assertEqual(sent_payloads[1]["max_tokens"], 1280)
+            self.assertEqual(sent_payloads[0]["max_tokens"], 4096)
+            self.assertEqual(sent_payloads[1]["max_tokens"], 4608)
 
             # 4. Resilience LLM : Resolveur, Specialist, DialogueController et LevelUpController ne plantent pas sur erreur backend
             class BoomBackend:
@@ -2239,7 +2247,7 @@ class TestAutoplaySystem(unittest.TestCase):
             ad = StillAdapter()
             chargen_mod.CharacterCreationController(backend=vb, max_steps=5, driver_adapter=ad).run()
             self.assertEqual(len(sondeur_called), 1, "Sondeur devait se declencher malgre les variations de pixels")
-            self.assertEqual(vb.max_tokens_seen[0], 512)
+            self.assertEqual(vb.max_tokens_seen[0], 4096)
 
             # F12 declenche pendant l'appel Vision -> STOPPED_BY_USER, zero action executee
             STOP_REQUEST_PATH.unlink(missing_ok=True)
@@ -2417,8 +2425,9 @@ class TestAutoplaySystem(unittest.TestCase):
             unittest.mock.patch.object(drv, "do_click", side_effect=lambda x, y, **kw: pop_clicks.append((x, y)) or {"ok": True}),
             unittest.mock.patch.object(drv.time, "sleep"),
         ):
-            drv.run_ui_macro("dismiss_popup", args={"wait_s": 0.0})
-        self.assertEqual(pop_clicks, [(500, 573)])
+            result = drv.run_ui_macro("dismiss_popup", args={"wait_s": 0.0})
+        self.assertEqual(pop_clicks, [])
+        self.assertEqual(result["error"], "NO_POPUP_OK")
 
         solver_mod = load_nest_module("Resolveur", "content/solver_agent.py")
         from core.handoff import HandoffReport

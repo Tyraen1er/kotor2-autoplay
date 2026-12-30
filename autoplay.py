@@ -357,6 +357,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     summary = orch.run(start_nest="Joueur", goal=args.goal or "")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     final_status = str(summary.get("status") or "").strip().upper()
+    if getattr(args, "_outcome", None) is not None:
+        args._outcome["status"] = final_status
     return 1 if final_status in _RUN_FAILURE_STATUSES else 0
 
 
@@ -421,6 +423,8 @@ def cmd_new_game(args: argparse.Namespace) -> int:
         )
         result = controller.run()
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if getattr(args, "_outcome", None) is not None:
+        args._outcome.update(status=result.get("status"), reason=str(result.get("error") or "")[:220])
     if result.get("status") == "ALREADY_IN_GAME":
         return 3
     return 0 if result.get("ok") else 1
@@ -456,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Lance la boucle de relais sequentielle a partir de Joueur.")
     p_run.add_argument("--backend", choices=["http", "mock", "opencode"], default="http")
     p_run.add_argument("--dry-run", action="store_true")
-    p_run.add_argument("--continuous", action="store_true", help="Mode campagne longue sans reveil Resolveur entre tranches saines.")
+    p_run.add_argument("--continuous", action="store_true", help="Campagne avec objectifs planifiés par le Resolveur et vérification après chaque étape.")
     p_run.add_argument("--max-hops", type=int, default=20)
     p_run.add_argument("--max-steps", type=int, default=8)
     p_run.add_argument("--in-process", action="store_true")
@@ -514,9 +518,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, outcome: dict | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args._outcome = outcome
     if args.command not in ("run", "new-game") or args.dry_run:
         return int(args.func(args))
 

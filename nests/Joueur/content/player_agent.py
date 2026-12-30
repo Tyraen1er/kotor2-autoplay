@@ -24,6 +24,8 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
 from auto_save import AutoSaveManager  # noqa: E402
 from combat_tactics import TacticalCombatController  # noqa: E402
 from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core import objectives, perception, procedures
+from core.campaign import Campaign, EFFECTS
 from core.handoff import HandoffReport, list_incident_reports  # noqa: E402
 from core.paths import RUNTIME_DIR, SESSIONS_DIR, STOP_REQUEST_PATH  # noqa: E402
 from core.specialist_runner import load_nest_module  # noqa: E402
@@ -37,7 +39,6 @@ from stuck_detector import MAX_CONSECUTIVE_ERRORS, StuckDetector, classify_lock_
 PROMPT_PATH = NEST_DIR / "documentation" / "prompt_mistral.md"
 MANUAL_PATH = NEST_DIR / "documentation" / "manuel_jeu_llm.md"
 MAX_DIRECTIVE_LINES = 12
-VISION_MAX_WIDTH = 768
 PLAYER_JOURNAL_NAME = "player_actions.jsonl"
 MAX_SONDEUR_ESCALATIONS_PER_TURN = 2
 DIRECTIVE_UNBLOCK_DIST_M = 1.5
@@ -128,8 +129,6 @@ def _load_system_prompt() -> str:
             "Tu es l'agent Joueur autonome pour KotOR 2. "
             'Retourne uniquement un JSON strict {"screen":"...","thought":"...","actions":[{"action":"...","args":{}}]}.'
         )
-    if MANUAL_PATH.is_file():
-        parts.append("--- MANUEL DE RÉFÉRENCE KOTOR 2 ---\n" + MANUAL_PATH.read_text(encoding="utf-8").strip())
     return "\n\n".join(parts)
 
 
@@ -193,15 +192,24 @@ def _format_state_brief(gs: dict[str, Any] | None) -> str:
         return "ÉTAT MOTEUR : indisponible."
     parts = [
         f"module={gs.get('module') or '?'}",
-        f"paused={gs.get('paused')}",
-        f"combat={gs.get('combat')}",
+        f"paused={gs.get('paused')} mask={gs.get('pause_mask')} fresh={gs.get('fresh')}",
+        f"orientation={gs.get('yaw_deg')} FP={gs.get('fp')}/{gs.get('max_fp')}",
+        f"combat={gs.get('combat')} solo={gs.get('solo')}",
         f"hud_visible={gs.get('hud_visible')}",
         f"pos=({gs.get('x')}, {gs.get('y')})",
     ]
+    if gs.get("unpaused_samples") is not None:
+        parts.append(f"unpaused_samples={gs['unpaused_samples']}")
+    if gs.get("_popup_ok") is not None:
+        parts.append(f"bouton_OK={gs['_popup_ok']}")
     if gs.get("hp") is not None:
         parts.append(f"PV={gs.get('hp')}/{gs.get('max_hp')}")
     if gs.get("target_valid"):
         parts.append(f"cible={gs.get('target_name')}({gs.get('target_hp')}/{gs.get('target_max_hp')})")
+        if gs.get("target_id"):
+            parts.append(f"id={gs['target_id']}")
+    if gs.get("fresh") and gs.get("interaction_result"):
+        parts.append(f"résultat moteur={gs['interaction_result']}")
     party_parts = [
         f"{m.get('name')}({m.get('hp')}/{m.get('max_hp')})"
         for m in (gs.get("party_members") or [])
@@ -272,12 +280,22 @@ def _build_user_prompt(
         f"PAS : {step_idx}/{max_steps} | UI_MODE={ui_mode}{sd_part}",
         _format_state_brief(gs),
     ]
+    menu = perception.menu_brief(gs, ui_mode)
+    if menu:
+        blocks.append(menu)
     if ui_knowledge.strip():
         blocks.append("ECRAN CONNU (effets de touches deja mesures sur cet ecran, applique-les) :\n" + ui_knowledge.strip())
     if map_brief.strip():
         blocks.append(map_brief.strip())
     if directive:
         blocks.append("DIRECTIVE RESOLVEUR (prioritaire, <=12 lignes) :\n" + directive)
+    if _manual_pause(gs, ui_mode):
+        blocks.append("Pause joueur normale pendant la réflexion (mask=2). Pour laisser agir le monde, "
+                      "utilise step, même si la directive parle d'Espace. Le pilote remet ensuite en pause. "
+                      "La mention PAUSE seule ne justifie ni dismiss_popup ni une escalade.")
+    elif ui_mode == "TERMINAL":
+        blocks.append("Console informatique visible. Le relevé du HUD peut être figé. Lis les choix sur "
+                      "l'image, envoie une seule touche numérique correspondant au choix voulu, puis réobserve.")
     if recent_actions:
         blocks.append("ACTIONS RÉCENTES : " + " -> ".join(recent_actions[-5:]))
     if combat_diff.strip():
@@ -314,19 +332,22 @@ def _decision_invariants(gs: dict[str, Any] | None, ui_mode: str) -> dict[str, A
     return {
         "module": str(state.get("module") or "").strip().lower(),
         "ui_mode": norm_mode,
+        "dlg_kind": state.get("dlg_kind"),
         "dlg_active": _is_dialogue_active(state, ui_mode),
         "combat": bool(state.get("combat")),
         # Sur un ecran modal (MODAL_GUI), Odyssey cesse de rafraichir game_state.txt apres 3 s :
         # ne pas invalider une decision valide pour une simple expiration de `fresh` hors HUD_INGAME.
         "fresh": state.get("fresh") if norm_mode == "HUD_INGAME" else None,
         "paused": state.get("paused"),
+        "pause_mask": state.get("pause_mask") if norm_mode == "HUD_INGAME" else None,
+        "popup_ok": state.get("_popup_ok") if norm_mode == "HUD_INGAME" else None,
         "target": (state.get("target_valid"), state.get("target_name"), state.get("target_id"), target_pos),
         "ingame": bool(ingame_val) if ingame_val is not None else None,
     }
 
 
-def _can_pause_hud_ingame(gs: dict[str, Any] | None, ui_mode: str) -> bool:
-    """Vrai uniquement si le jeu est en HUD_INGAME controlable, télémétrie fraîche, non pausé et pause permise."""
+def _controllable_hud(gs: dict[str, Any] | None, ui_mode: str) -> bool:
+    """Vérifier le contrôle du monde avant de toucher à la pause."""
     if not gs:
         return False
     if (ui_mode or "").strip().upper() != "HUD_INGAME":
@@ -343,11 +364,39 @@ def _can_pause_hud_ingame(gs: dict[str, Any] | None, ui_mode: str) -> bool:
         return False
     if gs.get("hud_visible") is not True:
         return False
-    if bool(gs.get("dlg_active")):
-        return False
-    if gs.get("paused") is not False:
-        return False
-    return gs.get("pause_mask") == 0
+    return not (gs.get("dlg_active") or gs.get("_popup_ok")
+                or (gs.get("menu") or {}).get("screen_id") == "message_box")
+
+
+def _can_pause_hud_ingame(gs: dict[str, Any] | None, ui_mode: str) -> bool:
+    return (_controllable_hud(gs, ui_mode) and gs.get("paused") is False
+            and gs.get("pause_mask") == 0)
+
+
+def _manual_pause(gs: dict[str, Any] | None, ui_mode: str) -> bool:
+    return (_controllable_hud(gs, ui_mode) and gs.get("paused") is True
+            and gs.get("pause_mask") == 2)
+
+
+def _resume_duration(actions: list, gs: dict, mode: str) -> float | None:
+    """Accepter uniquement Espace seul ou Espace puis attente, sous pause joueur."""
+    if len(actions) not in (1, 2) or not _manual_pause(gs, mode):
+        return None
+    if any(not isinstance(a, dict) or not isinstance(a.get("args", {}), dict) for a in actions):
+        return None
+    args = actions[0].get("args", {})
+    if (str(actions[0].get("action")).strip().lower() != "press"
+            or str(args.get("key")).strip().lower() != "space" or args.get("repeat", 1) != 1):
+        return None
+    if len(actions) == 1:
+        return 1.0
+    if str(actions[1].get("action")).strip().lower() != "wait":
+        return None
+    try:
+        seconds = float(actions[1].get("args", {}).get("seconds", 1.0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return min(2.0, seconds) if math.isfinite(seconds) and seconds >= 0.1 else None
 
 
 def _safe_pause_and_capture(
@@ -360,7 +409,10 @@ def _safe_pause_and_capture(
     try:
         gs = driver_mod.read_game_state()
         if _can_pause_hud_ingame(gs, "HUD_INGAME"):
-            driver_mod._set_pause(gs, True, "scan", remote_url)
+            check = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+            if (check is not None and driver_mod.detect_ui_mode(gs, check) == "HUD_INGAME"
+                    and driver_mod.locate_popup_ok_1024(check) is None):
+                driver_mod._set_pause(gs, True, "scan", remote_url)
     except Exception:
         pass
     try:
@@ -378,6 +430,14 @@ def _safe_pause_and_capture(
     except Exception:
         pass
     return screenshot_path
+
+
+def _normalize_ref_coords_1024(rx: float, ry: float, args: dict[str, Any]) -> tuple[float, float]:
+    """Convertit en repère 1024x768 si le modèle indique avoir lu ses coordonnées sur l'aperçu 768x576."""
+    space = str(args.get("space") or args.get("coord_space") or "").strip().lower()
+    if space in ("768x576", "768"):
+        return rx * (1024.0 / 768.0), ry * (768.0 / 576.0)
+    return rx, ry
 
 
 def _execute_live_action(
@@ -418,6 +478,7 @@ def _execute_live_action(
             ry = float(args["y"])
         except (KeyError, TypeError, ValueError):
             return {"ok": False, "error": "INVALID_CLICK_COORDS"}
+        rx, ry = _normalize_ref_coords_1024(rx, ry, args)
         if not (0.0 <= rx < 1024.0 and 0.0 <= ry < 768.0):
             return {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [rx, ry]}
         res = driver_mod.do_click(
@@ -471,12 +532,27 @@ def _execute_live_action(
             remote_url=remote_url,
         )
     if act == "scroll":
-        res = driver_mod.do_scroll(
-            int(args.get("clicks", -3)),
-            x=args.get("x"),
-            y=args.get("y"),
-            remote_url=remote_url,
-        )
+        sx_raw = args.get("x")
+        sy_raw = args.get("y")
+        if sx_raw is not None and sy_raw is not None:
+            try:
+                sx, sy = _normalize_ref_coords_1024(float(sx_raw), float(sy_raw), args)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "INVALID_SCROLL_COORDS"}
+            if not (0.0 <= sx < 1024.0 and 0.0 <= sy < 768.0):
+                return {"ok": False, "error": "OUT_OF_REFERENCE_BOUNDS", "ref": [sx, sy]}
+            res = driver_mod.do_scroll(
+                int(args.get("clicks", -3)),
+                x=sx / 1024.0,
+                y=sy / 768.0,
+                norm=True,
+                remote_url=remote_url,
+            )
+        else:
+            res = driver_mod.do_scroll(
+                int(args.get("clicks", -3)),
+                remote_url=remote_url,
+            )
         return res if isinstance(res, dict) else {"ok": True}
     if act == "type_text":
         res = driver_mod.do_type_text(
@@ -656,7 +732,7 @@ def _call_backend_json(
 ) -> dict[str, Any]:
     if not hasattr(backend, "chat_json"):
         raise TypeError("Le backend doit exposer une méthode chat_json(...).")
-    mime, image_b64 = encode_pil_image_b64(image, max_width=VISION_MAX_WIDTH, fmt="JPEG", quality=85)
+    mime, image_b64 = encode_pil_image_b64(image)
     sig = inspect.signature(backend.chat_json)
     params = sig.parameters
     accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -686,6 +762,8 @@ def run_player_turn(
     continuous: bool = False,
     *,
     tactics_memory: TacticsMemory | None = None,
+    objective: dict | None = None,
+    baseline: dict | None = None,
 ) -> HandoffReport:
     """Exécute un tour du Joueur jusqu'à DONE, ESCALATE (StuckDetector ou Mistral), STOPPED_BY_USER ou max_steps."""
     system_prompt = _load_system_prompt()
@@ -720,6 +798,13 @@ def run_player_turn(
     )
     detector = StuckDetector()
     sessions_dir_override = getattr(driver_adapter, "sessions_dir", None)
+    campaign = Campaign(session_id, sessions_dir_override)
+    if objective:
+        goal = objectives.describe(objective)
+        campaign.focus(objective["id"], renewed=incoming_from == "Resolveur")
+        catalog = system_prompt.partition("Actions autorisées :")[2]
+        system_prompt = PROMPT_PATH.with_name("execution.md").read_text(encoding="utf-8")
+        system_prompt += "\nActions autorisées :" + catalog
     ui_knowledge_inst = getattr(driver_adapter, "ui_knowledge", None) or _UI_KNOWLEDGE
 
     def _emit_event(payload: dict[str, Any]) -> None:
@@ -895,12 +980,12 @@ def run_player_turn(
                 pending_combat_chunks.append(c_now)
             if f_now:
                 pending_feedback_chunks.append(f_now)
-            img_now = None
-            try:
-                img_now = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
-            except Exception:
-                pass
+            img_now = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+            if img_now is None:
+                raise RuntimeError("Capture absente entre deux actions")
             mode_now = driver_mod.detect_ui_mode(gs_now, img_now)
+            if callable(locate_popup_fn):
+                gs_now["_popup_ok"] = locate_popup_fn(img_now) is not None
             return gs_now, mode_now, f_now
         if driver_adapter is not None:
             for getter_name in ("get_state", "read_state"):
@@ -988,6 +1073,7 @@ def run_player_turn(
                     pass
             if reloaded_after_wipe:
                 auto_saver.mark_save_loaded("party_wiped_reload")
+                campaign.reset_after_load()
 
         if use_live_driver:
             last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
@@ -1010,11 +1096,13 @@ def run_player_turn(
             game_state=last_gs,
             data={
                 **({"parent_incident_id": parent_inc} if parent_inc else {}),
-                **({"reloaded_after_wipe": True} if reloaded_after_wipe else {}),
+                **({"reloaded_after_wipe": True, "reset_plan": True} if reloaded_after_wipe else {}),
                 "ui_mode": last_ui_mode,
                 "screen_known": screen_known_val,
+                "suggested_nest": stuck.get("suggested_nest"),
                 "action_error_count": action_error_count,
                 "llm_error_count": llm_error_count,
+                "campaign_brief": campaign.brief(),
             },
             summary_md=(
                 f"Déclencheur `{stuck['trigger']}` (sévérité={stuck['severity']}, "
@@ -1023,9 +1111,14 @@ def run_player_turn(
         )
 
     eff_max_steps = max(1, int(max_steps))
+    last_auto_dismiss_step = -99
     for step_idx in range(1, eff_max_steps + 1):
         if STOP_REQUEST_PATH.is_file():
             return _stopped_report(step_idx)
+        if use_live_driver and campaign.data.get("pending"):
+            # Laisser passer un cycle de télémétrie après une commande instantanée.
+            if not driver_mod.interruptible_sleep(0.25):
+                return _stopped_report(step_idx)
 
         # 1. Observer l'état courant
         img: Any = None
@@ -1103,10 +1196,62 @@ def run_player_turn(
                 continue
             missing_window_streak = 0
             last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+            locate_popup_fn = getattr(driver_mod, "locate_popup_ok_1024", None)
+            popup_btn = locate_popup_fn(img) if (callable(locate_popup_fn) and img is not None) else None
+            # Fermeture 0-LLM immediate des notifications/tutoriels centres a bouton unique [ OK ] en jeu
+            # (ex. QUETES EN COURS + NOUVELLE ENTREE DANS LE JOURNAL empilees au debut de 001ebo).
+            menu_buttons = ((last_gs.get("menu") or {}).get("buttons") or {}) if isinstance(last_gs.get("menu"), dict) else {}
+            cancel_enabled = bool((menu_buttons.get("BTN_CANCEL") or {}).get("enabled"))
+            if (
+                popup_btn is not None
+                and last_gs.get("ingame") is True
+                and not last_gs.get("dlg_active")
+                and last_ui_mode in ("HUD_INGAME", "MODAL_GUI")
+                and not cancel_enabled
+                and step_idx > last_auto_dismiss_step + 1
+                and not STOP_REQUEST_PATH.is_file()
+            ):
+                last_auto_dismiss_step = step_idx
+                try:
+                    dm_res = driver_mod.run_ui_macro(
+                        "dismiss_popup",
+                        args={"image": img},
+                        remote_url=remote_url,
+                    )
+                    if _classify_action_outcome("macro", {"name": "dismiss_popup"}, dm_res)["kind"] == "stopped":
+                        return _stopped_report(step_idx)
+                    _emit_event(
+                        {
+                            "hop": next_seq,
+                            "type": "auto_dismiss_popup",
+                            "step": step_idx,
+                            "coords_1024": (dm_res or {}).get("coords_1024") if isinstance(dm_res, dict) else [list(popup_btn)],
+                            "dismissed_count": (dm_res or {}).get("dismissed_count", 1) if isinstance(dm_res, dict) else 1,
+                        },
+                    )
+                    action_labels.append("macro(dismiss_popup:auto)")
+                    last_gs = driver_mod.read_game_state()
+                    img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+                    if prev_img is not None and img is not None:
+                        screen_diff_pct = driver_mod.compute_screen_diff_pct(prev_img, img, center_only=True)
+                    prev_img = img
+                    last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+                    popup_btn = locate_popup_fn(img) if (callable(locate_popup_fn) and img is not None) else None
+                except Exception as dm_exc:
+                    if STOP_REQUEST_PATH.is_file() or type(dm_exc).__name__ == "StoppedByUser":
+                        return _stopped_report(step_idx)
+            if img is not None and callable(locate_popup_fn):
+                last_gs["_popup_ok"] = popup_btn is not None
         else:
             last_gs = {"available": True, "fresh": True, "module": "dry_run", "paused": True, "combat": False}
             last_ui_mode = "HUD_INGAME"
 
+        verdict = campaign.observe(last_gs, last_ui_mode, feedback_diff)
+        if verdict:
+            _emit_event({"hop": next_seq, "type": "effect", "step": step_idx, **verdict})
+        if continuous and campaign.data.get("review") and last_gs.get("fresh"):
+            # Une transition sera réévaluée par le Joueur une fois le HUD stabilisé.
+            expected_module = last_gs.get("module") or expected_module
         if expected_module is None and last_gs.get("module"):
             expected_module = str(last_gs["module"])
 
@@ -1147,10 +1292,55 @@ def run_player_turn(
             return _stopped_report(step_idx)
         if auto_save_res and auto_save_res.get("ok"):
             action_labels.append(f"auto_save({auto_save_res.get('reason', '')})")
+            if use_live_driver and auto_save_res.get("savenfo_patched") and auto_save_res.get("save_dir"):
+                try:
+                    tools = load_nest_module("Dialogues-Quetes", "content/tools.py")
+                    journal = tools.inspect_active_quests(save_name=auto_save_res["save_dir"])
+                    if journal.get("ok"):
+                        campaign.quests(journal["quests"])
+                    else:
+                        _emit_event({"hop": next_seq, "type": "quest_read_error", "error": journal.get("error")})
+                except Exception as exc:
+                    _emit_event({"hop": next_seq, "type": "quest_read_error", "error": str(exc)})
+
+        poi = None
+        if objective is not None:
+            review = campaign.data.get("review", "")
+            if not objective:
+                event = ("PLAN_REQUIRED", "Première observation. Choisir le prochain objectif.")
+            else:
+                marker = ""
+                if last_ui_mode == "TERMINAL":
+                    marker = "terminal"
+                elif objective["kind"] == "COMBATTRE" and last_gs.get("combat") and last_gs.get("fresh"):
+                    marker = "combat"
+                if marker and marker not in campaign.data.get("gestures", []):
+                    campaign.data.setdefault("gestures", []).append(marker)
+                    campaign.save()
+                if last_ui_mode == "HUD_INGAME" and objectives.controlled(last_gs):
+                    area = (_get_cached_area_map(last_gs["module"]) if use_live_driver
+                            else getattr(driver_adapter, "area", None))
+                    poi = objectives.exact_poi(objective, last_gs, area)
+                event = objectives.assess(objective, baseline or {}, last_gs, last_ui_mode, poi,
+                                          review, campaign.data.get("gestures", []))
+            if event:
+                status, reason = event
+                verified = status == "OBJECTIVE_REACHED"
+                if verified:
+                    _report_directive_outcome(True, note=reason)
+                if use_live_driver:
+                    last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
+                data = {"verified": verified, "ui_mode": last_ui_mode, "review": review,
+                        "feedback": feedback_diff.strip()[-360:],
+                        "map": _build_sector_map_brief(last_gs, exploration_tracker)[:1050] if use_live_driver else ""}
+                return HandoffReport(session_id=session_id, seq=next_seq, from_nest="Joueur", to_nest="Resolveur",
+                                     status=status, reason=reason, summary_md=reason, screenshot_path=last_shot_path,
+                                     game_state=last_gs, data=data)
 
         # 1c. Detection PNJ non hostile proche non encore interroge (en mode exploration hors combat et sans directive specialiste)
         if (
             use_live_driver
+            and objective is None
             and not has_specialist_directive
             and not STOP_REQUEST_PATH.is_file()
             and last_ui_mode == "HUD_INGAME"
@@ -1216,9 +1406,14 @@ def run_player_turn(
                 pass
 
         # 1d. Pilotage direct des dialogues, chargen et montees de niveau en live
+        panel = (last_gs.get("menu") or {}).get("screen_id")
+        level_panel = panel in ("leveluppnl_p", "pwrlvlup_p") or (
+            panel in ("abchrgen_p", "skchrgen_p", "ftchrgen_p") and last_gs.get("ingame") is True
+        )
         if (
             use_live_driver
             and last_ui_mode == "CHARGEN"
+            and not level_panel
             and not has_specialist_directive
             and not chargen_attempted
             and expected_module is None
@@ -1261,7 +1456,8 @@ def run_player_turn(
             except Exception:
                 pass
 
-        if use_live_driver and _is_dialogue_active(last_gs, last_ui_mode) and not has_specialist_directive and not dialogue_attempted:
+        if (use_live_driver and not level_panel and _is_dialogue_active(last_gs, last_ui_mode)
+                and (objective or not has_specialist_directive) and not dialogue_attempted):
             try:
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
                 dlg_ctrl = dlg_mod.DialogueController(
@@ -1271,6 +1467,7 @@ def run_player_turn(
                     save_name="latest",
                     module_hint=str(last_gs.get("module") or ""),
                     escalate_terminals=True,
+                    objective=(goal + " " + directive).strip() if objective else "",
                 )
                 dlg_res = dlg_ctrl.run()
                 action_labels.append(f"dialogue({dlg_res.get('turns', 0)}t:{dlg_res.get('status', '')})")
@@ -1287,7 +1484,7 @@ def run_player_turn(
                         to_nest="Resolveur",
                         incident_id=inc_id,
                         status="ESCALATE",
-                        reason="Terminal informatique ou énigme détecté via telemetry_dev v3 (computer_p).",
+                        reason="Terminal informatique ou énigme détecté via la télémétrie du dialogue.",
                         screenshot_path=last_shot_path,
                         game_state=last_gs,
                         data={"parent_incident_id": parent_inc} if parent_inc else {},
@@ -1346,17 +1543,21 @@ def run_player_turn(
             and not has_specialist_directive
             and not levelup_attempted
             and (
-                (last_ui_mode == "MODAL_GUI" and any(k in fb_low for k in ("niveau", "level")))
+                level_panel or (last_ui_mode == "MODAL_GUI" and any(k in fb_low for k in ("niveau", "level")))
                 or (pending_levelup and last_ui_mode in ("HUD_INGAME", "MODAL_GUI"))
             )
         ):
             levelup_attempted = True
             pending_levelup = False
             try:
-                if last_ui_mode == "HUD_INGAME":
+                if last_ui_mode == "HUD_INGAME" and not level_panel:
                     driver_mod.do_press("c", hold=0.08, remote_url=remote_url)
                     time.sleep(0.6)
-                lu_res = LevelUpController(backend, max_steps=16, dry_run=False).run()
+                lu_res = LevelUpController(backend, dry_run=False).run()
+                _emit_event({"type": "levelup", "step": step_idx, "status": lu_res.get("status"),
+                             "level": (lu_res.get("plan") or {}).get("current_level"),
+                             "level_submitted": lu_res.get("level_submitted"),
+                             "choices": lu_res.get("choices"), "menu_checks": lu_res.get("menu_checks")})
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
                 if lu_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)
@@ -1369,8 +1570,8 @@ def run_player_turn(
                 last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
                 if lu_res.get("ok") and last_ui_mode == "HUD_INGAME":
                     continue
-            except Exception:
-                pass
+            except Exception as exc:
+                _emit_event({"type": "levelup_error", "step": step_idx, "error": str(exc)})
 
         # 2. Vérifier StuckDetector avant d'appeler le modèle
         if STOP_REQUEST_PATH.is_file():
@@ -1378,6 +1579,14 @@ def run_player_turn(
         grace_active = grace_steps_remaining > 0
         ui_brief = _ui_knowledge_brief(img, ui_knowledge_inst) if last_ui_mode != "HUD_INGAME" else ""
         screen_known = bool(ui_brief) if (img is not None and last_ui_mode != "HUD_INGAME") else None
+        if verdict and campaign.data["failures"] >= 2:
+            campaign.data["failures"] = 0
+            campaign.save()
+            return _build_stuck_escalation(
+                {"trigger": "EFFECT_MISSED", "severity": "medium", "suggested_nest": "Resolveur",
+                 "reason": f"Deux effets attendus absents sur des états frais. Dernier essai {verdict['action']} "
+                           f"→ {verdict.get('expected_result')} [not_observed]"},
+                step_idx, img_for_check=img, screen_known_val=screen_known)
         stuck = detector.evaluate(
             gs=last_gs,
             screen_diff_pct=screen_diff_pct,
@@ -1413,6 +1622,16 @@ def run_player_turn(
                         time.sleep(0.1)
                         last_gs = driver_mod.read_game_state()
                         paused_ok = bool(last_gs.get("paused"))
+                    if paused_ok:
+                        # Aligner l'image et le relevé envoyés au modèle après la pause du pilote.
+                        img = driver_mod.do_capture(grid=False, focus=False, remote_url=remote_url)
+                        if img is None:
+                            raise RuntimeError("Capture absente après la pause")
+                        prev_img = img
+                        last_ui_mode = driver_mod.detect_ui_mode(last_gs, img)
+                        if callable(locate_popup_fn):
+                            last_gs["_popup_ok"] = locate_popup_fn(img) is not None
+                        paused_ok = _manual_pause(last_gs, last_ui_mode)
                 except Exception as exc:
                     if (STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser"
                             or getattr(getattr(exc, "response", None), "status_code", None) == 423):
@@ -1443,19 +1662,17 @@ def run_player_turn(
 
         pre_llm_invariants = _decision_invariants(last_gs, last_ui_mode)
 
-        # 3b. Interroger Mistral (bascule rapide TEXT en combat actif, sinon VISION 768px)
+        # 3b. Séparer capture locale de sécurité et envoi de l’image au modèle.
         map_brief = (
             _build_sector_map_brief(last_gs, exploration_tracker=exploration_tracker)
             if use_live_driver
             else (exploration_tracker.format_prompt_brief(str(last_gs.get("module") or "")) if last_gs.get("module") else "")
         )
-        fast_text_mode = (
-            step_idx > 1
-            and step_idx % 3 != 0
-            and last_ui_mode == "HUD_INGAME"
-            and bool(last_gs.get("combat"))
-            and bool(combat_diff.strip())
-            and (screen_diff_pct is None or screen_diff_pct >= 0.9)
+        fast_text_mode = perception.text_ready(
+            last_gs, last_ui_mode, step_idx, combat_diff=combat_diff,
+            uncertain=bool(action_error_count or llm_error_count or directive
+                           or (verdict and verdict["result"] != "observed")
+                           or (screen_diff_pct is not None and screen_diff_pct < 0.9)),
         )
         user_prompt = _build_user_prompt(
             goal=goal,
@@ -1471,14 +1688,52 @@ def run_player_turn(
             ui_knowledge=ui_brief,
             screen_diff_pct=screen_diff_pct,
         )
+        if objective:
+            user_prompt += "\nEFFETS DE CET OBJECTIF\n" + campaign.local_brief()
+        else:
+            user_prompt += "\nMÉMOIRE DE CAMPAGNE\n" + campaign.brief()
+        review_event = campaign.data.get("review") if (
+            continuous and not objective and not directive and last_ui_mode == "HUD_INGAME"
+            and last_gs.get("fresh") and not last_gs.get("combat") and not last_gs.get("dlg_active")
+        ) else None
+        if review_event:
+            fast_text_mode = False
+            user_prompt += ("\nRÉÉVALUATION DU PLAN après " + review_event +
+                            ". Reconsidère le sous-objectif et renseigne subgoal, hypothesis et intent avant d’agir.")
+        menu_sent = bool(perception.menu_brief(last_gs, last_ui_mode))
+        if not menu_sent and use_live_driver and last_ui_mode in ("MODAL_GUI", "CHARGEN"):
+            user_prompt += "\n" + perception.ocr_hint(img)
+        if fast_text_mode:
+            user_prompt += "\nObservation texte. Demande need_vision si nécessaire."
+        automatic = None
+        if objective and not directive and not action_error_count and not campaign.data.get("pending"):
+            automatic = objectives.pilot_action(objective, last_gs, last_ui_mode, poi,
+                                                campaign.data.get("gestures", []))
         t_call = time.monotonic()
         try:
-            decision = _call_backend_json(
+            if use_live_driver and not fast_text_mode and img is None:
+                raise ValueError("Vision requise mais capture absente")
+            decision = automatic or _call_backend_json(
                 backend,
                 system_prompt,
                 user_prompt,
                 image=None if fast_text_mode else img,
             )
+            if not fast_text_mode and decision.get("need_vision") and not STOP_REQUEST_PATH.is_file():
+                raise ValueError("Vision déjà sollicitée ou indisponible")
+            wants_image = fast_text_mode and perception.needs_image(decision)
+            wants_manual = decision.get("need_manual") is True and MANUAL_PATH.is_file()
+            if (wants_image or wants_manual) and not STOP_REQUEST_PATH.is_file():
+                if wants_image and img is None:
+                    raise ValueError("Vision demandée mais capture absente")
+                _emit_event({"hop": next_seq, "step": step_idx, "type": "context_requested",
+                             "vision": wants_image, "manual": wants_manual, "profile": getattr(backend, "last_profile", {})})
+                if wants_manual:
+                    user_prompt += "\n" + MANUAL_PATH.read_text(encoding="utf-8")
+                fast_text_mode = False
+                decision = _call_backend_json(backend, system_prompt, user_prompt + "\nContexte complété. Décide.", img)
+                if decision.get("need_vision") or decision.get("need_manual"):
+                    raise ValueError("Demande de contexte répétée")
             # Une reponse JSON valide du modele remet UNIQUEMENT llm_error_count a 0, JAMAIS action_error_count !
             llm_error_count = 0
         except Exception as exc:
@@ -1529,13 +1784,21 @@ def run_player_turn(
                 "type": "decision",
                 "step": step_idx,
                 "ui_mode": last_ui_mode,
-                "vision": not fast_text_mode,
+                "vision": not automatic and not fast_text_mode and img is not None,
+                "objective_id": (objective or {}).get("id"),
+                "pilot": automatic.get("gesture") if automatic else None,
+                "menu_screen": (last_gs.get("menu") or {}).get("screen_id") if menu_sent else None,
+                "menu_tick": last_gs.get("menu_tick") if menu_sent else None,
+                "profile": {} if automatic else getattr(backend, "last_profile", {}),
+                "intent": decision.get("intent"),
+                "expected_result": decision.get("expected_result"),
                 "backend_s": round(time.monotonic() - t_call, 1),
                 "thought": decision.get("thought"),
                 "actions": raw_actions,
                 "game_state": {
                     k: last_gs.get(k)
-                    for k in ("fresh", "ingame", "leader_valid", "module", "paused", "combat", "dlg_active")
+                    for k in ("fresh", "ingame", "leader_valid", "module", "paused", "pause_mask",
+                              "unpaused_samples", "combat", "dlg_active")
                 },
             },
         )
@@ -1577,6 +1840,8 @@ def run_player_turn(
                 if post_img is None:
                     raise RuntimeError("Capture indisponible après la décision")
                 post_ui_mode = driver_mod.detect_ui_mode(post_gs, post_img)
+                if callable(locate_popup_fn):
+                    post_gs["_popup_ok"] = locate_popup_fn(post_img) is not None
             except Exception as exc:
                 if (STOP_REQUEST_PATH.is_file() or type(exc).__name__ == "StoppedByUser"
                         or getattr(getattr(exc, "response", None), "status_code", None) == 423):
@@ -1614,6 +1879,17 @@ def run_player_turn(
             for k in pre_llm_invariants
             if pre_llm_invariants.get(k) != post_llm_invariants.get(k)
         ]
+        if perception.menu_changed(last_gs, post_gs, img, (lambda: post_img) if use_live_driver else None):
+            changed_invariants.append("menu")
+        if (use_live_driver and last_ui_mode == post_ui_mode == "TERMINAL"
+                and not perception.same_terminal_image(img, post_img)):
+            changed_invariants.append("terminal")
+        if automatic:
+            # La position et la cible peuvent avoir changé entre les deux relevés.
+            checked = objectives.pilot_action(objective, post_gs, post_ui_mode, poi,
+                                              campaign.data.get("gestures", []))
+            if checked != automatic:
+                changed_invariants.append("pilot")
         if changed_invariants:
             _emit_event(
                 {
@@ -1657,11 +1933,58 @@ def run_player_turn(
                 return _build_stuck_escalation(post_stuck, step_idx, img_for_check=img)
             break
 
+        # N'écrire une intention qu'après revalidation de l'observation.
+        if review_event and any(isinstance(decision.get(k), str) and decision[k].strip()
+                                for k in ("subgoal", "intent")):
+            campaign.data.pop("review", None)
+            _emit_event({"hop": next_seq, "type": "plan_review", "step": step_idx, "reason": review_event})
+        campaign.plan({"intent": decision.get("intent")} if objective else decision)
+        effect = decision.get("expected_result")
+        effect = effect if effect in EFFECTS else ""
+        # Une intention par lot. La référence est l'état revalidé avant la première action.
+        batch_gs, batch_ui = dict(post_gs), post_ui_mode
+        action_gs = post_gs
+        duration = _resume_duration(raw_actions, post_gs, post_ui_mode)
+        if duration is not None:
+            raw_actions = [{"action": "step", "args": {"duration": duration}}]
+            _emit_event({"hop": next_seq, "type": "resume_as_step", "step": step_idx, "duration": duration})
+            if effect == "ui_changed":
+                effect = ""
+        if (len(raw_actions) == 1 and isinstance(raw_actions[0], dict) and raw_actions[0].get("action") == "step"
+                and _manual_pause(post_gs, post_ui_mode) and effect in ("", "world_resumed")):
+            # S'il reste une interaction en attente, ce pas sert d'abord à en mesurer l'effet.
+            effect = "" if campaign.data.get("pending") else "world_resumed"
+        elif effect == "world_resumed":
+            effect = ""
+        if objective and len(raw_actions) > 1:
+            _emit_event({"hop": next_seq, "type": "single_action", "step": step_idx,
+                         "discarded": len(raw_actions) - 1})
+            raw_actions = raw_actions[:1]
+            effect = ""
+        batch_size = len(raw_actions)
+        batch_labels: list[str] = []
+        batch_feedback: list[str] = []
+        batch_status = "executed"
+        world_ran = False
+        time_only = True
+        if len(raw_actions) > 6:
+            _emit_event({"hop": next_seq, "type": "batch_limit", "step": step_idx, "requested": len(raw_actions)})
+
         # 4. Traiter les actions retournées
         step_had_action_error = False
         step_had_action_success = False
 
-        for act_item in raw_actions[:6]:
+        def record_batch() -> None:
+            if not batch_labels:
+                return
+            status = batch_status
+            if effect and status == "executed" and len(batch_labels) != batch_size:
+                # Un lot incomplet n'est jamais un échec causal.
+                status = "interrupted"
+            campaign.attempt(" → ".join(batch_labels), effect, batch_gs, batch_ui, status,
+                             "\n".join(batch_feedback), world_ran=world_ran, time_only=time_only)
+
+        for act_index, act_item in enumerate(raw_actions[:6]):
             if STOP_REQUEST_PATH.is_file():
                 return _stopped_report(step_idx)
             if not isinstance(act_item, dict):
@@ -1672,7 +1995,18 @@ def run_player_turn(
                 {"hop": next_seq, "type": "action", "step": step_idx, "ui_mode": last_ui_mode, "action": act_name, "args": act_args},
             )
 
+            if objective and act_name in ("interruption", "done") and not batch_labels:
+                note = str(act_args.get("summary") or act_args.get("reason") or decision.get("thought") or "")
+                if use_live_driver:
+                    last_shot_path = _safe_pause_and_capture(driver_mod, remote_url, session_id, next_seq)
+                return HandoffReport(
+                    session_id=session_id, seq=next_seq, from_nest="Joueur", to_nest="Resolveur",
+                    status="OBJECTIVE_REACHED" if act_name == "done" and note else "INTERRUPTION",
+                    reason=note[:320] or "Observation à vérifier", summary_md=note[:400],
+                    game_state=post_gs, screenshot_path=last_shot_path,
+                    data={"verified": False, "ui_mode": post_ui_mode})
             if act_name in ("escalate", "blocked"):
+                record_batch()
                 reason = str(
                     act_args.get("reason")
                     or decision.get("thought")
@@ -1690,7 +2024,7 @@ def run_player_turn(
                     except Exception:
                         pass
                 voluntary_to_nest = "Resolveur"
-                if suggested == "Sondeur":
+                if suggested == "Sondeur" and last_ui_mode != "HUD_INGAME":
                     sondeur_count = max(unknown_screen_escalations, _count_session_sondeur_turns(session_id))
                     unknown_screen_escalations = sondeur_count + 1
                     if sondeur_count < MAX_SONDEUR_ESCALATIONS_PER_TURN:
@@ -1710,6 +2044,8 @@ def run_player_turn(
                         **({"parent_incident_id": parent_inc} if parent_inc else {}),
                         "ui_mode": last_ui_mode,
                         "screen_known": bool(_ui_knowledge_brief(img, ui_knowledge_inst)) if img is not None else None,
+                        "suggested_nest": suggested,
+                        "campaign_brief": campaign.brief(),
                     },
                     summary_md=(
                         f"Escalade volontaire (`{act_name}`, suggestion={suggested}) : {reason}\n"
@@ -1718,10 +2054,16 @@ def run_player_turn(
                 )
 
             if act_name == "done":
+                if batch_labels and (effect or objective):
+                    # Vérifier le résultat au tour suivant avant de conclure.
+                    batch_size = act_index
+                    break
+                record_batch()
                 # #10 : ne crediter une tactique que si au moins une action/progression a eu lieu
                 if (
                     (directive_actions_succeeded > 0 or step_had_action_success or bool(directive_progression_note))
                     and not step_had_action_error
+                    and not (verdict and verdict["result"] != "observed")
                     and action_error_count == 0
                     and directive_action_errors == 0
                 ):
@@ -1737,6 +2079,13 @@ def run_player_turn(
                     game_state=last_gs,
                 )
 
+            if act_name not in ("wait", "step"):
+                time_only = False
+                # Une reprise avant la dernière commande (ex. navigate puis r)
+                # ne prouve pas qu'elle a pu agir. Garder les faits du début du lot.
+                world_ran = False
+                batch_gs["paused"] = action_gs.get("paused")
+                batch_gs["unpaused_samples"] = action_gs.get("unpaused_samples")
             if act_name == "dialogue":
                 dlg_mod = load_nest_module("Dialogues-Quetes", "content/dialogue_controller.py")
                 dlg_ctrl = dlg_mod.DialogueController(
@@ -1745,6 +2094,7 @@ def run_player_turn(
                     dry_run=dry_run,
                     driver_adapter=driver_adapter,
                     save_name=str(act_args.get("save_name") or "latest"),
+                    objective=goal if objective else "",
                     module_hint=str(last_gs.get("module") or ""),
                 )
                 dlg_res = dlg_ctrl.run()
@@ -1752,6 +2102,8 @@ def run_player_turn(
                 action_labels.append(f"dialogue({dlg_res.get('status', '')})")
                 if dlg_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)
+                batch_labels.append("dialogue")
+                batch_status = "executed" if dlg_res.get("ok") else "error"
                 if dlg_res.get("ok"):
                     step_had_action_success = True
                 else:
@@ -1761,17 +2113,23 @@ def run_player_turn(
             if act_name == "levelup":
                 lu_ctrl = LevelUpController(
                     backend,
-                    archetype=str(act_args.get("archetype") or "sentinel_balanced"),
-                    current_level=int(act_args.get("current_level", 2)),
-                    max_steps=int(act_args.get("max_steps", 16)),
+                    archetype=act_args.get("archetype") or None,
+                    current_level=int(act_args["current_level"]) if act_args.get("current_level") else None,
+                    max_steps=int(act_args.get("max_steps", 32)),
                     dry_run=dry_run,
                     driver_adapter=driver_adapter,
                 )
                 lu_res = lu_ctrl.run()
+                _emit_event({"type": "levelup", "step": step_idx, "status": lu_res.get("status"),
+                             "level": (lu_res.get("plan") or {}).get("current_level"),
+                             "level_submitted": lu_res.get("level_submitted"),
+                             "choices": lu_res.get("choices"), "menu_checks": lu_res.get("menu_checks")})
                 action_history.append({"action": act_name, "args": act_args})
                 action_labels.append(f"levelup({lu_res.get('status', '')})")
                 if lu_res.get("status") == "STOPPED_BY_USER":
                     return _stopped_report(step_idx)
+                batch_labels.append("levelup")
+                batch_status = "executed" if lu_res.get("ok") else "error"
                 if lu_res.get("ok"):
                     step_had_action_success = True
                 else:
@@ -1789,7 +2147,21 @@ def run_player_turn(
             t_act = time.monotonic()
             exec_res: Any = None
             exec_exc: BaseException | None = None
-            if driver_adapter is not None and hasattr(driver_adapter, "execute"):
+            if (act_name == "press" and str(act_args.get("key")).strip().lower() == "space"
+                    and batch_ui in ("HUD_INGAME", "TERMINAL")):
+                exec_res = {"ok": False, "error": "UNSAFE_SPACE: utiliser step seul sur HUD en pause joueur"}
+            elif act_name == "step" and (batch_ui == "TERMINAL" or action_gs.get("_popup_ok")):
+                exec_res = {"ok": False, "error": "HUD_OBSCURED"}
+            elif act_name == "procedure":
+                try:
+                    pilot = getattr(driver_adapter, "probe_driver", None)
+                    if use_live_driver:
+                        probe = load_nest_module("Sondeur", "content/probe_agent.py")
+                        pilot = probe.LiveProbeDriver(driver_mod, remote_url)
+                    exec_res = procedures.replay(ui_knowledge_inst, act_args.get("id"), last_ui_mode, pilot)
+                except Exception as exc:
+                    exec_exc = exc
+            elif driver_adapter is not None and hasattr(driver_adapter, "execute"):
                 try:
                     exec_res = driver_adapter.execute(act_name, act_args)
                 except Exception as exc:
@@ -1815,21 +2187,70 @@ def run_player_turn(
                     pending_combat_chunks.append(c_act)
                 if f_act:
                     pending_feedback_chunks.append(f_act)
+                    batch_feedback.append(f_act)
+                world_ran = world_ran or exec_res.get("world_ran") is True
 
             outcome = _classify_action_outcome(act_name, act_args, exec_res, exc=exec_exc)
             target_desc = outcome["target"]
             elapsed_act_s = round(time.monotonic() - t_act, 2)
 
             if is_load_first_save and outcome["kind"] == "ok":
+                campaign.reset_after_load()
                 auto_saver.mark_save_loaded("macro:load_first_save")
+                if objective:
+                    loaded = (exec_res or {}).get("game_state") or {}
+                    return HandoffReport(session_id=session_id, seq=next_seq, from_nest="Joueur", to_nest="Resolveur",
+                                         status="INTERRUPTION", reason="Sauvegarde rechargée, reprendre le plan.",
+                                         game_state=loaded, data={"reset_plan": True})
                 if isinstance(exec_res, dict) and isinstance(exec_res.get("game_state"), dict):
                     loaded_mod = str(exec_res["game_state"].get("module") or "").strip().lower()
                     if loaded_mod:
                         auto_saver.last_module = loaded_mod
+                batch_labels.clear()
+                step_had_action_success = True
+                action_labels.append("load_first_save")
+                _emit_event({"hop": next_seq, "type": "action_done", "step": step_idx, "action": act_name,
+                             "target": target_desc, "stop_reason": outcome["stop_reason"], "action_s": elapsed_act_s})
+                break
 
             if outcome["kind"] == "stopped":
                 return _stopped_report(step_idx, outcome["reason"])
 
+            if act_name == "step" and outcome["kind"] == "error" and isinstance(exec_exc, RuntimeError):
+                # Un dialogue ou une transition peut retirer le HUD avant que
+                # smart_step confirme la pause. Ne jamais renvoyer Espace.
+                try:
+                    after_step = _peek_fresh_post_action_state()
+                except Exception as exc:
+                    issue = _classify_action_outcome(act_name, act_args, exec_res, exc=exc)
+                    if issue["kind"] == "stopped":
+                        return _stopped_report(step_idx, issue["reason"])
+                    after_step = None
+                if after_step is not None:
+                    new_gs, new_ui, _ = after_step
+                    new_dialogue = new_gs.get("dlg_active") and not action_gs.get("dlg_active")
+                    new_area = (new_gs.get("module") and action_gs.get("module")
+                                and new_gs["module"] != action_gs["module"])
+                    if new_ui == "TERMINAL" and batch_ui == "HUD_INGAME":
+                        # L'écran de la console peut figer le tick avant la confirmation du pilote.
+                        last_gs, last_ui_mode = new_gs, new_ui
+                        _emit_event({"hop": next_seq, "type": "action_interrupted", "step": step_idx,
+                                     "action": "step", "stop_reason": "TERMINAL", "reason": str(exec_exc)})
+                        if batch_labels:
+                            batch_size = len(batch_labels)
+                            effect = "ui_changed"
+                        break
+                    if new_gs.get("fresh") and (new_dialogue or new_area):
+                        last_gs, last_ui_mode = new_gs, new_ui
+                        _emit_event({"hop": next_seq, "type": "action_interrupted", "step": step_idx,
+                                     "action": "step", "stop_reason": "DIALOGUE" if new_dialogue else "MODULE_CHANGED",
+                                     "reason": str(exec_exc), "action_s": elapsed_act_s})
+                        # Vérifier les commandes déjà envoyées au prochain relevé.
+                        batch_size = len(batch_labels)
+                        break
+
+            batch_labels.append(f"{act_name}({target_desc})")
+            batch_status = "executed" if outcome["kind"] == "ok" else outcome["kind"]
             if outcome["kind"] == "interrupted":
                 nav_notes = _format_navigate_notes(exec_res) if (act_name == "navigate" and isinstance(exec_res, dict)) else ""
                 label_int = (
@@ -1911,6 +2332,29 @@ def run_player_turn(
                 },
             )
 
+            if automatic:
+                campaign.data.setdefault("gestures", []).append(automatic["gesture"])
+            if act_name == "procedure" or batch_ui == "TERMINAL":
+                break
+
+            has_next = act_index + 1 < min(batch_size, 6)
+            interacting = arrived_poi is not None and (
+                (act_name == "press" and str(act_args.get("key") or "").strip().lower() in ("r", "enter"))
+                or act_name == "click"
+            )
+            peeked = None
+            if interacting or has_next:
+                try:
+                    peeked = _peek_fresh_post_action_state()
+                except Exception as exc:
+                    issue = _classify_action_outcome(act_name, act_args, exec_res, exc=exc)
+                    if issue["kind"] == "stopped":
+                        return _stopped_report(step_idx, issue["reason"])
+                    _emit_event({"hop": next_seq, "type": "batch_interrupted", "step": step_idx,
+                                 "reason": "observation_failed", "error": str(exc)})
+                    batch_status = "interrupted"
+                    break
+
             # P1 #4 : gestion arrivee vs interaction tentee vs resultat confirme
             if act_name == "navigate":
                 g_info: dict[str, Any] = {}
@@ -1934,20 +2378,14 @@ def run_player_turn(
                 elif g_info.get("kind") or g_info.get("poi_key") or g_info.get("tag"):
                     # Simple arrivee : ne JAMAIS appeler mark_looted ni mark_spoken ici !
                     arrived_poi = g_info
-            elif arrived_poi is not None and (
-                (act_name == "press" and str(act_args.get("key") or "").strip().lower() in ("r", "enter"))
-                or act_name == "click"
-            ):
+            elif interacting:
                 # Interaction explicite tentee sur le POI atteint : a confirmer sur l'etat relu !
                 pending_interaction_poi = dict(arrived_poi)
                 pending_interaction_module = cur_mod_now
                 pending_interaction_gui_panels = int(last_gs.get("gui_panels") or 0)
                 fb_act = str(exec_res.get("feedback_log_diff") or "") if isinstance(exec_res, dict) else ""
-                peeked = _peek_fresh_post_action_state()
                 if peeked is not None:
                     gs_after_int, mode_after_int, fb_after_int = peeked
-                    prev_dlg_active = _is_dialogue_active(last_gs, last_ui_mode)
-                    prev_ui_mode = last_ui_mode
                     _confirm_pending_interaction(
                         gs_after_int,
                         mode_after_int,
@@ -1955,14 +2393,35 @@ def run_player_turn(
                     )
                     last_gs = gs_after_int
                     last_ui_mode = mode_after_int
-                    # Si l'interaction (ex. R) vient d'ouvrir un dialogue ou un ecran modal, couper le lot
-                    # pour ne pas envoyer des touches prevues pour l'ecran precedent (ex. 1)
-                    if (
-                        (_is_dialogue_active(last_gs, last_ui_mode) and not prev_dlg_active)
-                        or (last_ui_mode != prev_ui_mode)
-                    ):
-                        break
 
+            # Après une touche, une boîte ou un combat peut remplacer le HUD.
+            # Un changement de cible seul est attendu pour les lots e → r.
+            if has_next and peeked is not None:
+                action_gs, cur_ui, _ = peeked
+                if cur_ui == "TERMINAL" and batch_ui == "HUD_INGAME":
+                    # La console est déjà ouverte. Annuler la suite du lot, notamment Espace.
+                    last_gs, last_ui_mode = action_gs, cur_ui
+                    batch_size = len(batch_labels)
+                    effect = "ui_changed"
+                    _emit_event({"hop": next_seq, "type": "batch_interrupted", "step": step_idx,
+                                 "reason": "TERMINAL"})
+                    break
+                if (cur_ui != batch_ui or action_gs.get("module") != batch_gs.get("module")
+                        or ((action_gs.get("menu") or {}).get("screen_id")
+                            != (batch_gs.get("menu") or {}).get("screen_id"))
+                        or bool(action_gs.get("combat")) != bool(batch_gs.get("combat"))
+                        or _is_dialogue_active(action_gs, cur_ui) != _is_dialogue_active(batch_gs, batch_ui)
+                        or (batch_ui == "HUD_INGAME" and (
+                            (batch_gs.get("fresh") and not action_gs.get("fresh"))
+                            or action_gs.get("_popup_ok") != batch_gs.get("_popup_ok")
+                            or action_gs.get("pause_mask") != batch_gs.get("pause_mask")))):
+                    last_gs, last_ui_mode = action_gs, cur_ui
+                    _emit_event({"hop": next_seq, "type": "batch_interrupted", "step": step_idx,
+                                 "reason": "context_changed"})
+                    batch_status = "interrupted"
+                    break
+
+        record_batch()
         # Mise a jour stricte de action_error_count a la fin du pas (P1 #3)
         if step_had_action_error:
             action_error_count += 1

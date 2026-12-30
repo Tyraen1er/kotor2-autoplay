@@ -189,6 +189,7 @@ def smart_step(
     if not no_unpause:
         gs = drv._set_pause(gs, False, backend, remote_url)
     module = gs["module"]
+    world_ran = not gs["paused"] and duration > 0
     t0 = time.monotonic()
     while not gs["paused"]:
         if is_stop_requested():
@@ -221,6 +222,7 @@ def smart_step(
     return {
         "ok": True,
         "elapsed_s": round(elapsed, 2),
+        "world_ran": world_ran,
         "auto_paused_mid_step": auto_paused,
         "combat_log_diff": diffs["combat_log"],
         "feedback_log_diff": diffs["feedback_log"],
@@ -401,6 +403,7 @@ def advance_and_scan(
         "stop_reason": stop_reason,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "pulses": steps_done,
+        "world_ran": bool(use_state and steps_done),
         "wall_bounces": bounces,
         "combat_log_diff": diffs["combat_log"],
         "feedback_log_diff": diffs["feedback_log"],
@@ -519,9 +522,8 @@ def navigate_to(
         turn_rate = 2.6
         calibrated = False
         if math.hypot(gx - gs["x"], gy - gs["y"]) > stop_dist:
-            was_paused = gs.get("paused") is True
             gs = drv._set_pause(gs, False, backend, remote_url)
-            unpaused_by_us = was_paused or True
+            unpaused_by_us = True
         while time.monotonic() - t0 < max_seconds:
             if is_stop_requested():
                 raise _StopMotion("STOPPED_BY_USER")
@@ -608,6 +610,7 @@ def navigate_to(
         "ok": stop_reason in ("ARRIVED", "COMBAT_OR_AUTOPAUSE", "INTERACTION"),
         "stopped": stop_reason == "STOPPED_BY_USER",
         "mode": "telemetry_sector_nav",
+        "world_ran": unpaused_by_us,
         "stop_reason": stop_reason,
         "goal": goal,
         "poi_key": str(goal.get("poi_key") or ""),
@@ -806,10 +809,71 @@ def run_ui_macro(
             return {"ok": True, "macro": m, "click_recommended": c1, "click_ok": c2}
 
         if m == "dismiss_popup":
-            # Bouton "[ OK ]" blanc des notifications didacticielles HUD en jeu (1024x768 : (500, 573), sans focus clavier)
-            click_res = menu_click(500, 573)
-            _sleep(float(a.get("wait_s", 0.35)))
-            return {"ok": True, "macro": m, "click": click_res}
+            # Bouton "[ OK ]" centré des notifications HUD / popups didacticielles en jeu :
+            # la hauteur varie selon le nombre de lignes (y ~ 400 sur "NOUVELLE ENTRÉE DANS LE JOURNAL",
+            # y ~ 440..573 sur les grands tutoriels), et plusieurs popups peuvent être empilées.
+            wait_s = float(a.get("wait_s", 0.35))
+            max_dismiss = max(1, min(4, int(a.get("max_dismiss", 3))))
+            locate_fn = getattr(drv, "locate_popup_ok_1024", None)
+
+            def _grab_popup_image(seed_img: Any = None) -> Any:
+                if seed_img is not None:
+                    return seed_img
+                try:
+                    if remote_url:
+                        return drv.do_capture(grid=False, focus=False, remote_url=remote_url)
+                    win_live = drv.find_kotor2_window()
+                    if isinstance(win_live, dict) and win_live.get("hwnd"):
+                        return drv.do_capture(grid=False, focus=False, remote_url=None)
+                except Exception:
+                    return None
+                return None
+
+            clicks_done: list[dict[str, Any]] = []
+            coords_1024: list[tuple[int, int]] = []
+            cur_img = _grab_popup_image(a.get("image"))
+            detected = locate_fn(cur_img) if (callable(locate_fn) and cur_img is not None) else None
+
+            if detected is None:
+                # Une simple mention PAUSE ne justifie aucun clic dans le monde.
+                return {"ok": False, "macro": m, "detected": False, "coords_1024": [],
+                        "dismissed_count": 0, "error": "NO_POPUP_OK"}
+
+            prev_btn: tuple[int, int] | None = None
+            same_btn_streak = 0
+            for idx in range(max_dismiss):
+                if detected is None:
+                    break
+                if prev_btn is not None and abs(detected[0] - prev_btn[0]) <= 3 and abs(detected[1] - prev_btn[1]) <= 3:
+                    same_btn_streak += 1
+                    if same_btn_streak >= 2:
+                        break
+                else:
+                    same_btn_streak = 0
+                prev_btn = detected
+                bx, by = int(detected[0]), int(detected[1])
+                click_res = menu_click(bx, by)
+                clicks_done.append(click_res)
+                coords_1024.append((bx, by))
+                _sleep(wait_s)
+                if isinstance(click_res, dict) and click_res.get("ok") is False:
+                    break
+                if idx + 1 >= max_dismiss:
+                    break
+                next_img = _grab_popup_image(None)
+                if next_img is None:
+                    break
+                detected = locate_fn(next_img) if callable(locate_fn) else None
+
+            last_click = clicks_done[-1] if clicks_done else {"ok": False}
+            return {
+                "ok": not (isinstance(last_click, dict) and last_click.get("ok") is False),
+                "macro": m,
+                "detected": True,
+                "coords_1024": coords_1024,
+                "dismissed_count": len(clicks_done),
+                "click": last_click,
+            }
 
         if m == "quicksave":
             cs_dir = Path(getattr(drv, "CLOUDSAVES_DIR", CLOUDSAVES_DIR))

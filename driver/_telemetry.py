@@ -1,4 +1,4 @@
-"""Sous-module interne : journaux (combat_log, feedback_log) et télémétrie telemetry_dev v3."""
+"""Sous-module interne : journaux (combat_log, feedback_log) et télémétrie telemetry_dev v3/v4."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from driver._menu import MENU_MAX_AGE_S, read_snapshot
+
 sys.dont_write_bytecode = True
 
 try:
@@ -22,6 +24,7 @@ KOTOR2_DIR = Path(KOTOR2_DIR)
 COMBAT_LOG = KOTOR2_DIR / "combat_log.txt"
 FEEDBACK_LOG = KOTOR2_DIR / "feedback_log.txt"
 GAME_STATE_FILE = KOTOR2_DIR / "game_state.txt"
+MENU_STATE_FILE = KOTOR2_DIR / "menu_state.txt"
 STATE_FILE = Path(tempfile.gettempdir()) / "kotor2_test_driver_state.json"
 
 
@@ -163,6 +166,31 @@ def _tick_ms() -> int:
     return ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
 
 
+def _valid_v4(kv: dict[str, str]) -> bool:
+    """Contrat de telemetry_dev_v4. La dernière ligne répète le tick d'ouverture."""
+    if (kv.get("telemetry_version") != "4" or next(reversed(kv)) != "snapshot_tick"
+            or kv.get("snapshot_tick") != kv.get("tick")):
+        return False
+    if kv["ingame"] == "0":
+        return len(kv) == 6
+    samples = kv.get("unpaused_samples", "")
+    if not samples.isdecimal() or len(samples) > 10 or int(samples) > 0xFFFFFFFF:
+        return False
+    if kv["target_valid"] == "1":
+        oid = kv.get("target_id", "")
+        if (not oid.isdecimal() or len(oid) > 10 or not 0 < int(oid) <= 0xFFFFFFFF
+                or int(oid) == 0x7F000000):
+            return False
+    elif "target_id" in kv:
+        return False
+    if kv.get("dlg_active") == "1":
+        count = kv.get("dlg_reply_count", "")
+        return (kv.get("dlg_kind") in ("1", "2") and len(count) == 1 and count.isdecimal()
+                and "dlg_text" in kv and "dlg_speaker" in kv
+                and all(f"dlg_reply_{i}" in kv for i in range(1, int(count) + 1)))
+    return kv.get("dlg_active") == "0" and "dlg_kind" not in kv
+
+
 def _snapshot_fields(raw: bytes) -> dict[str, str]:
     kv: dict[str, str] = {}
     for line in raw.decode("cp1252", errors="replace").splitlines():
@@ -174,15 +202,20 @@ def _snapshot_fields(raw: bytes) -> dict[str, str]:
             return {}
         kv[key] = value.strip()
     if "ingame" not in kv:
-        return kv if "tick" not in kv else {}
+        return kv if "tick" not in kv and "telemetry_version" not in kv else {}
     if not raw.endswith(b"\n") or not kv.get("tick", "").isdecimal() or len(kv["tick"]) > 10:
         return {}
     if int(kv["tick"]) > 0xFFFFFFFF:
         return {}
     if any(kv.get(k) not in ("0", "1") for k in ("ingame", "leader_valid", "target_valid")):
         return {}
+    v4 = any(key in kv for key in ("telemetry_version", "snapshot_tick", "unpaused_samples", "dlg_kind"))
+    if v4 and not _valid_v4(kv):
+        return {}
     if kv["ingame"] == "0":
-        return kv if len(kv) == 4 and kv["leader_valid"] == kv["target_valid"] == "0" else {}
+        if kv["leader_valid"] != "0" or kv["target_valid"] != "0":
+            return {}
+        return kv if len(kv) == 4 or v4 else {}
     if any(kv.get(k) not in ("0", "1") for k in ("paused", "solo", "hud_visible", "combat")):
         return {}
     expected = {
@@ -227,8 +260,24 @@ def _snapshot_fields(raw: bytes) -> dict[str, str]:
     return kv
 
 
+def read_menu_state(max_age_s: float = MENU_MAX_AGE_S) -> dict[str, Any]:
+    """Dernier menu utilisable ou dictionnaire vide. Même répertoire que le HUD."""
+    drv = _facade()
+    path = getattr(drv, "MENU_STATE_FILE", MENU_STATE_FILE)
+    if path == MENU_STATE_FILE:
+        path = getattr(drv, "GAME_STATE_FILE", GAME_STATE_FILE).with_name("menu_state.txt")
+    return read_snapshot(path, getattr(drv, "_tick_ms", _tick_ms), max_age_s)
+
+
 def read_game_state(max_age_s: float = 3.0) -> dict[str, Any]:
-    """Lit et normalise `game_state.txt`."""
+    """Le menu v4 est indépendant, y compris avant le premier relevé du HUD."""
+    state = _read_hud_state(max_age_s)
+    if not state.get("raw") or state.get("telemetry_version") == "4":
+        state.update(read_menu_state(max_age_s))
+    return state
+
+
+def _read_hud_state(max_age_s: float) -> dict[str, Any]:
     gs_file = getattr(_facade(), "GAME_STATE_FILE", GAME_STATE_FILE)
     if not gs_file.exists():
         return {"available": False, "fresh": False}
@@ -371,6 +420,12 @@ def read_game_state(max_age_s: float = 3.0) -> dict[str, Any]:
         "ingame": ingame,
         "module": kv.get("module", ""),
         "screen": screen,
+        "telemetry_version": kv.get("telemetry_version"),
+        "unpaused_samples": int(kv["unpaused_samples"]) if kv.get("telemetry_version") == "4" and ingame else None,
+        "dlg_kind": {"1": "dialogue", "2": "terminal"}.get(kv.get("dlg_kind")) if dlg_active else None,
+        "target_id": (kv.get("target_id", "")[:64] or None) if target_valid else None,
+        "quest_revision": kv.get("quest_revision", "")[:48],
+        "interaction_result": kv.get("interaction_result", "")[:180],
         "hud_visible": hud_visible,
         "hud_bar_active": hud_bar_active,
         "gui_panels": gui_panels,
@@ -410,8 +465,11 @@ def format_game_state_digest(gs: dict[str, Any] | None = None) -> str:
     """Formate un bloc HUD textuel ultra-lisible pour Mistral 5 Nano."""
     drv = _facade()
     s = gs if gs is not None else (drv.read_game_state if drv else read_game_state)()
+    from core.perception import menu_brief
+
+    menu = menu_brief(s)
     if not s.get("available") or not s.get("fresh"):
-        return "ÉTAT MOTEUR (game_state.txt) : indisponible ou jeu sur menu hors-partie."
+        return menu or "ÉTAT MOTEUR (game_state.txt) : indisponible ou jeu sur menu hors-partie."
 
     parts_top: list[str] = []
     if s.get("module"):
@@ -460,4 +518,6 @@ def format_game_state_digest(gs: dict[str, Any] | None = None) -> str:
         for idx_r, r_txt in enumerate(s.get("dlg_replies") or [], start=1):
             lines.append(f"    [{idx_r}] {r_txt}")
 
+    if menu:
+        lines.append(menu)
     return "\n".join(lines)

@@ -8,9 +8,7 @@ du mode `DIALOGUE_OR_CUTSCENE`.
 
 from __future__ import annotations
 
-import base64
 import inspect
-import io
 import json
 import logging
 import sys
@@ -29,6 +27,8 @@ for _p in (str(PROJECT_ROOT), str(SCRIPT_DIR), str(PROJECT_ROOT / "driver")):
         sys.path.insert(0, _p)
 
 import core.paths as _core_paths  # noqa: E402
+from core.basalt_manager import encode_pil_image_b64  # noqa: E402
+from core import perception  # noqa: E402
 from core.paths import STOP_REQUEST_PATH  # noqa: E402
 
 _INITIAL_STOP_REQUEST_PATH: Path = Path(STOP_REQUEST_PATH)
@@ -287,19 +287,7 @@ def _encode_image_b64(full_img: Any, npc_crop: Any = None, replies_crop: Any = N
             target = stitched
         except Exception:
             target = full_img
-    if target is None:
-        return None, None
-    try:
-        buf = io.BytesIO()
-        target.convert("RGB").save(buf, format="JPEG", quality=88, optimize=True)
-        return "image/jpeg", base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        try:
-            buf = io.BytesIO()
-            target.save(buf, format="PNG")
-            return "image/png", base64.b64encode(buf.getvalue()).decode("ascii")
-        except Exception:
-            return None, None
+    return encode_pil_image_b64(target)
 
 
 def _format_quests_summary(quests: list[dict[str, Any]], max_items: int = 8) -> str:
@@ -337,9 +325,11 @@ _TERMINAL_OR_PUZZLE_KEYWORDS: tuple[str, ...] = (
 
 
 def is_terminal_or_puzzle_state(gs: dict[str, Any] | None) -> bool:
-    """Detecte un terminal informatique (computer_p) ou une enigme a code via telemetry_dev v3."""
+    """Detecte un terminal informatique (computer_p) ou une enigme a code via telemetry_dev v3/v4."""
     if not gs or not gs.get("dlg_active"):
         return False
+    if gs.get("dlg_kind") == "terminal":
+        return True
     speaker = str(gs.get("dlg_speaker") or "").strip()
     text_low = str(gs.get("dlg_text") or "").lower()
     replies_low = " ".join(str(r) for r in (gs.get("dlg_replies") or [])).lower()
@@ -367,6 +357,7 @@ class DialogueController:
         save_name: str = "latest",
         module_hint: str = "",
         escalate_terminals: bool = False,
+        objective: str = "",
         log_path: str | Path | None = None,
     ) -> None:
         self.backend = backend
@@ -376,6 +367,7 @@ class DialogueController:
         self.save_name = str(save_name or "latest")
         self.module_hint = str(module_hint or "")
         self.escalate_terminals = bool(escalate_terminals)
+        self.objective = objective
         self.log_path: Path | None = Path(log_path) if log_path is not None else None
         self.events: list[dict[str, Any]] = []
         self.active_quests: list[dict[str, Any]] = _load_active_quests_safe(self.save_name, module_hint=self.module_hint)
@@ -779,13 +771,16 @@ class DialogueController:
 
             prompt_blocks = [
                 f"TOUR DIALOGUE : {turn}/{self.max_turns} | UI_MODE={ui_mode}",
-                f"ETAT MOTEUR : {json.dumps(gs, ensure_ascii=False)}",
+                f"ETAT MOTEUR : {json.dumps(perception.prompt_state(gs), ensure_ascii=False)}",
             ]
+            menu = perception.menu_brief(gs, ui_mode)
+            if menu:
+                prompt_blocks.append(menu)
             if v3_lines:
                 prompt_blocks.append("\n".join(v3_lines))
             prompt_blocks.extend(
                 [
-                    f"QUETES ACTIVES ({self.save_name}) :\n{quests_summary}",
+                    f"OBJECTIF UNIQUE : {self.objective}" if self.objective else f"QUETES ACTIVES ({self.save_name}) :\n{quests_summary}",
                     f"HISTORIQUE RECENT : {recent_hist}",
                     "Retourne uniquement le JSON strict attendu.",
                 ]
@@ -957,6 +952,9 @@ class DialogueController:
                         "choices_made": choices_made,
                         "ended_ui_mode": "HUD_INGAME",
                     }
+                if perception.menu_changed(gs, post_gs):
+                    self._log_event("stale_menu_changed", turn=turn)
+                    continue
                 post_count, post_replies = _extract_known_replies(post_gs)
                 if action == "reply" and post_count > 0 and (
                     post_count != known_count or (replies_list and post_replies and post_replies != replies_list)

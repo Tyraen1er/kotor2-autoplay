@@ -186,7 +186,7 @@ class SequentialRelayOrchestrator:
                 break
 
             hop_question = question if hop == 1 else ""
-            hop_goal = goal if (hop == 1 or (self.continuous and current_nest == "Joueur")) else ""
+            hop_goal = goal if hop == 1 else ""
 
             if self.isolate_processes:
                 report, report_path = self._run_subprocess_turn(
